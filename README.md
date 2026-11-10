@@ -15,7 +15,7 @@ pip install -e .
 
 ## Run the pipeline
 ```bash
-python scripts/stage1_build_base.py                                        # OSM base map → data/stage1, data/cache/road_graph_drive.graphml
+python scripts/stage1_build_base.py                                        # OSM base map → data/stage1, data/cache/road_graph_drive.graphml (tải lại từ Overpass nếu chưa có graphml)
 python scripts/fetch_routes.py fetch && python scripts/fetch_routes.py build   # TomTom durations → data/final/od_matrix.csv, test_legs.csv (needs .env key)
 python scripts/calibrate_estimator.py                                      # Fit speed per road group × slot → configs/estimator_params.json
 python scripts/build_road_graph.py                                         # RL dataset → data/final/{pois,road_nodes,road_edges}.csv
