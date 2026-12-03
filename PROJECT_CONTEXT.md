@@ -65,7 +65,7 @@ Chi tiết các bước và trạng thái nằm trong `docs/DATA_TASKS.md` của
 |---|---|---|
 | D1 | **Node = POI + hub** | 50 POI trong `configs/pois.py` (mã `P001`–`P050`) và 5 hub trong `configs/hubs.py` (mã `H01`–`H05`, **đang chờ nhóm duyệt**). A và B được chọn trong số các hub. |
 | D2 | **Thời gian = TomTom API theo khung giờ** | `scripts/fetch_routes.py`. Mỗi cặp × mỗi khung giờ là 1 request, `departAt` là thứ Tư sắp tới. **Không khai tải trọng xe**, vì nếu khai thì TomTom áp giờ cấm xe tải và bắt đi vòng. Kiểm chứng bằng 20 chặng GPS thật (lệnh `validate`). |
-| D3 | **Cấm theo giờ ở vành đai trung tâm** | Công văn 4883/UBND-SGTVT (19/07/2019): xe khách trên 30 chỗ không vào vành đai trong **10:30–12:00** và **16:30–19:00**. Đa giác ở `data/references/central_ring.geojson`.<br>• Một tuyến bị coi là "vào vành đai" khi đi sâu hơn 200 m vào trong, không tính 300 m đầu/cuối và dải 25 m sát mép (dải này là đường bao, được phép đi).<br>• Không còn tuyến hợp lệ thì `feasible = 0`.<br>• **Được phép đi trục Duy Tân – Nguyễn Văn Trỗi – Trần Thị Lý** (Công văn 1710/UBND-SGTVT, 04/2022; GPS 2026 xác nhận xe vẫn đi trục này trong giờ cấm). |
+| D3 | **Cấm theo giờ ở vành đai trung tâm** | Công văn 4883/UBND-SGTVT (19/07/2019): xe khách trên 30 chỗ không vào vành đai trong **10:30–12:00** và **16:30–19:00**. Đa giác ở `data/references/central_ring.geojson`.<br>• Một tuyến bị coi là "vào vành đai" khi đi sâu hơn 200 m vào trong, không tính 300 m đầu/cuối và dải 25 m sát mép (dải này là đường bao, được phép đi).<br>• Không còn tuyến hợp lệ thì `feasible = 0`. |
 | D4 | **Điểm POI = điểm Bayes trên số sao Google Maps** | `score = (v/(v+m))·R + (m/(v+m))·C`. Trong đó v là số review, R là số sao, m là số review trung bình, C là số sao trung bình. Nhóm đã chọn công thức này. **Bỏ** đánh giá của tài xế vì không liên hệ được tài xế. |
 | D5 | **Thuật toán routing: PPO + GNN** | GNN (ví dụ GraphSAGE hoặc attention) trên đồ thị đầy đủ 55 nút. Action là chọn điểm tiếp theo. Action mask che các cặp có `feasible = 0` và các điểm không còn kịp về B. Baseline là greedy và đường ngắn nhất. |
 | D6 | **OSM chỉ dùng làm bản đồ nền và để kiểm tra** | Đồ thị chặng 1 (`data/stage1/`) dùng để rà toạ độ POI (`scripts/audit_pois.py`) và vẽ bản đồ. Không dùng nó để tính thời gian. |
@@ -118,21 +118,29 @@ build_gps_trips.py ─► fetch_routes.py validate ─► reports/gps_validation
 
 ---
 
-## 6. Môi trường RL (PPO + GNN)
+## 6. Môi trường RL – dò đường từng ngã rẽ (chốt 10/11/2026)
 
-- **State:** điểm hiện tại, giờ hiện tại và khung giờ, thời gian còn lại, các POI đã đi qua. Thêm embedding GNN của 55 nút; đặc trưng của mỗi nút gồm toạ độ, điểm POI, đã đi qua chưa, và thời gian ngắn nhất về B.
-- **Action:** chọn điểm tiếp theo. Bị che (mask) khi:
-  - `feasible = 0` trong khung giờ hiện tại;
-  - POI đã đi qua rồi;
-  - `duration_s(i→j) + T_B(j)` lớn hơn thời gian còn lại.
-- **Reward:**
-  - `+score` của điểm đến;
-  - `+score` của các POI trong `pois_passed`, mỗi POI chỉ tính lần đầu;
-  - phạt nhỏ theo thời gian;
-  - thưởng khi tới B.
-  - Gợi ý: đưa `score` về thang 1–10 bằng min–max, vì điểm Bayes chỉ nằm trong khoảng 3,97–4,54.
-- **Train:** sinh ngẫu nhiên A, B (trong số hub), giờ xuất phát và ngân sách.
-- **Baseline:** greedy (điểm/phút) và đường ngắn nhất A→B.
+Dữ liệu: `data/final/road_nodes.csv`, `road_edges.csv`, `pois.csv` (xem `road_graph_card.md`).
+`size_level` lấy theo **bề rộng mặt đường thật** (CSDL đường phố danang.gov.vn; cột `width_m` chỉ ở `data/interim/road_edges_full.csv`, RL không cần) khi có: ≥ 14 m lớn, 9–14 vừa, 7–9 nhỏ, 5–7 rất nhỏ; đoạn < 5 m bị bỏ. Thiếu bề rộng thì theo loại đường OSM.
+**Mục tiêu bài toán: tối đa tổng điểm POI đi ngang trên tuyến A → B trong thời gian C. Tuyến dài không sao.**
+Xe chỉ ĐI NGANG POI, không dừng đón trả.
+
+- **State:** nút hiện tại, B, khung giờ, thời gian còn lại, các nút / POI đã đi qua.
+- **Action:** chọn đoạn đi ra từ nút hiện tại (tối đa 5 ngả). Bị che (mask) khi:
+  - khung giờ cấm (`ban_noon`, `ban_evening`) và đoạn có `ring_deep = 1`;
+  - thời gian đã dùng + `time_<slot>` vượt C.
+- **Có HAI loại điểm, tách riêng – KHÔNG gộp:**
+  1. **Reward đường đi (để RL học dò đường):** tính **theo từng bước (mỗi nút / mỗi đoạn đi qua)**, không theo km,
+     theo `size_level` của đoạn: đường to **cộng**, đường hẹp **trừ nặng** (big > medium > small > local).
+     POI KHÔNG nằm trong reward này.
+  2. **Điểm POI (để chọn tuyến):** tổng `score` (pois.csv) của các POI trong `pois_passed` dọc tuyến, mỗi POI tính
+     một lần. Dùng để so sánh và CHỌN tuyến, không dùng để dạy rẽ.
+- **Quy trình:** model dò A → B; tới B thì dò lại từ đầu nhiều lần để tìm tuyến tốt hơn; tuyến được chọn = tuyến tới
+  B trong C có tổng điểm POI cao nhất.
+- **Lưu ý cho người viết env:** đường to luôn được cộng nên model có thể chạy vòng gom điểm → C chặn; có thể cần thêm
+  thưởng khi tới B / không cho quay lại nút cũ. POI chỉ dùng để chọn tuyến → các lần dò lại cần đủ ngẫu nhiên.
+- **Train:** A, B ngẫu nhiên (địa chỉ bất kỳ, gắn nút bằng `ABEstimator.snap()`), giờ xuất phát, ngân sách C.
+- **Baseline:** đường nhanh nhất A → B (Dijkstra trên `time_<slot>`).
 
 ---
 

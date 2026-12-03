@@ -78,3 +78,34 @@ Hạn mức TomTom miễn phí ~2.500 request/ngày → 14.850 request ≈ **6 n
 - Dữ liệu độ rộng đường: thay bằng kích thước xe khai cho TomTom; nếu tìm được số liệu nhà nước thì dùng để kiểm tra.
 - Không dùng Google Routes API (điều khoản cấm tải hàng loạt và dùng để train AI); Goong giữ làm phương án dự phòng
   (`--provider goong`, không có giờ xuất phát).
+
+
+## 7. Cập nhật 09/11/2026 – A, B là địa chỉ bất kỳ
+
+Bài toán gốc: người dùng gõ địa chỉ A, B bất kỳ. `od_matrix.csv` giữ vai trò phần POI → POI; 5 hub chỉ là ví dụ A/B.
+
+| Việc | Trạng thái |
+|---|---|
+| Chặng đi ra từ Cầu Rồng: khai `vehicleHeading` = 90°, lấy lại 270 chặng (`fetch --refetch-from P001`) | ⏳ chờ chạy |
+| `src/busroute/graph/ab_estimator.py`: thời gian A/B bất kỳ trên đồ thị OSM, hiệu chỉnh theo TomTom (`scripts/calibrate_estimator.py`) | ✅ sai số 15–18 % trên hub, khớp feasible 97,5–99,9 % |
+| 5 điểm kiểm tra T01–T05 (`configs/test_points.py`) → `data/final/test_legs.csv` (`fetch --with-test-points`, ~2.850 lượt) | ⏳ chờ chạy |
+| Đặc tả train / kiểm tra / demo cho A/B bất kỳ: `docs/AB_ROUTING.md` | ✅ |
+
+
+## 8. Cập nhật 10/11/2026 – dataset ĐỒ THỊ ĐƯỜNG để RL tự chọn đường từng ngã rẽ
+
+Nhóm chọn cho RL tự học đường đi (không đưa sẵn đường nhanh nhất). Dataset mới (`data/final/road_graph_card.md`):
+
+| File | Nội dung |
+|---|---|
+| `pois.csv` | 50 POI: `point_id`, `name`, `score`. Xe chỉ **đi ngang** POI (không dừng) → thưởng lấy qua `road_edges.pois_passed` |
+| `road_nodes.csv` | 37.713 ngã tư (OSM): `node_id`, `lat`, `lon`, `ring_deep` (A/B sâu trong vành đai → không hợp lệ giờ cấm) |
+| `road_edges.csv` | 84.766 đoạn có hướng: `edge_id`, `from_node`, `to_node`, `length_m` (m), `size_level` big/medium/small/local (reward đường đi), `time_<slot>` × 5, `ring_deep` (che giờ cấm), `pois_passed` (điểm POI). Bảng đầy đủ: `data/interim/road_edges_full.csv` |
+
+- Đường khu dân cư (`residential`): chỉ giữ phố có tên thật hoặc ≥ 2 làn; bỏ kiệt / hẻm / ngõ.
+- Bề rộng mặt đường thật từ CSDL đường phố danang.gov.vn (`scripts/street_width.py`): có bề rộng thì xếp mức theo mét (≥ 14 lớn, 9–14 vừa, 7–9 nhỏ, 5–7 rất nhỏ), bỏ đoạn < 5 m.
+- Thời gian đoạn = chiều dài × tốc độ hiệu chỉnh từ TomTom (không dùng maxspeed: sai 61 %).
+- Đi ngang POI: đoạn cách POI ≤ 100 m; POI khuôn viên rộng / lùi sâu nới tới đoạn gần nhất + 20 m (≤ 250 m) → cả 50 POI đều có đường đi ngang.
+- A, B: địa chỉ bất kỳ, gắn vào nút lúc chạy (`ABEstimator.snap()`). Nút gắn của POI / hub / điểm kiểm tra chỉ còn ở `data/interim/points_snap.csv` (kiểm tra, bản đồ).
+- Kiểm chứng: đường nhanh nhất trên đồ thị lệch TomTom 12–15 % (điểm kiểm tra), 16–20 % (POI, tỉ lệ ≈ 0,97); khớp đi được 98–100 %.
+- `od_matrix.csv` / `test_legs.csv` giữ làm chuẩn so sánh.
