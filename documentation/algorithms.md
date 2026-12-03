@@ -72,7 +72,16 @@ All POI-level and street-level solvers implement `BaseRouteSolver[TContext, TRaw
 
 Optional `--workers N` (default `1`) accelerates multi-source SciPy C `dijkstra` via
 `ThreadPoolExecutor` (GIL released) and runs batch `ALNS`/`VNS`/`ACO` evaluations over Linux
-`fork` workers (CoW shared graph arrays).
+`fork` workers (CoW shared graph arrays). Optional `--ppo-rollouts N` (default `1`) evaluates
+PPO using `1` deterministic rollout plus `N - 1` masked temperature-ladder stochastic rollouts
+(`1.0 → 1.35` on `street-*`, `1.0 → 1.2` on `poi`) over the permutation-equivariant
+`WaypointAttentionPolicy` (`poi`, supporting pairwise travel-time attention bias and arrival-slot
+feasibility checks, followed by `_polish_route` 2-opt/1-relocate/1-swap/greedy-insert local
+search applied to **every** rollout, after which the polished routes are ranked so Best-of-N is
+monotonic in `N`) and `StreetEdgePolicy` (`street-*`, with zero-POI-cycle edge-repeat anti-loop
+masking, zero-POI cycle pruning, and automatic `13`- vs `15`-feature checkpoint compatibility).
+PPO is a fast approximate solver: see `documentation/ppo.md` §6.1 for its measured gap to
+`alns`/`vns`/`aco` on the long-haul `H01 → H05` query.
 
 
 ## Legacy OD-matrix problem and evaluation

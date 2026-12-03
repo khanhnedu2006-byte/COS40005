@@ -116,34 +116,25 @@ step):
 ### 3.2 Episode initialization (`BusRouteEnv.reset`)
 
 Each episode samples:
-- Two distinct snapped POI nodes `(A, B)` (unless overridden via `options` for
-  evaluation or web inference).
+- Two distinct snapped points `(A, B)` across **both hubs and POIs** (`include_hubs=True`, matching real evaluation scenarios; overridable via `options`).
 - Departure minute `start_minute` uniformly in `[06:00, 20:00)`.
-- Time budget `budget = direct(slot0, A -> B) * U(1.3, 2.5) + 15 min`, where
-  `max_episode_steps = 1000`.
-- The starting POI `A` is marked collected on reset (no step-0 reward) and
-  `poi_field` is initialized for the remaining intermediate POIs.
+- Time budget `budget = clip(direct(slot0, A -> B) * U(1.2, 6.0) + U(10, 60) min, max(1.15 * direct, 15 min), 240 min)`, where `max_episode_steps = 1000` (matching `WaypointBusEnv` and `90–240 min` evaluation queries).
+- The starting POI `A` (if any) is marked collected on reset (no step-0 reward) and `_active_rows` is initialized for the remaining intermediate POIs on `poi_distance_table(slot0)`.
 
 ### 3.3 Action space and action masking
 
-At node `cur` with outgoing edges `indptr[cur] : indptr[cur + 1]` (at most `K = 5`
-slots), the action space is `Discrete(5)`. Before every action, `_candidates()`
-computes the boolean action mask using the current time slot `slot`:
+At node `cur` with outgoing edges `indptr[cur] : indptr[cur + 1]` (at most `K = 5` slots), the action space is `Discrete(5)`. Before every action, `_candidates()` computes the boolean action mask using the current time slot `slot`:
 
 $$\text{slack}_j = \text{budget} - \text{elapsed} - t_j - 1.05 \cdot \text{to\_target}(\text{slot}, B)[\text{to}_j]$$
 
-An outgoing edge slot `j` is valid (`mask[j] = True`) iff `slack_j >= 0` (and
-padded slots beyond the node's out-degree remain `False`). If no outgoing edge
-passes the 5% `safety_margin = 1.05`, the fallback unmasks only the single edge
-minimizing `t_j + back_j` so `mask.any()` is always `True`. Selecting a masked
-action raises `ValueError`.
+An outgoing edge slot `j` is valid (`mask[j] = True`) iff `slack_j >= 0` (and padded slots beyond the node's out-degree remain `False`). If no outgoing edge passes the 5% `safety_margin = 1.05`, the fallback unmasks only the single edge minimizing `t_j + back_j` so `mask.any()` is always `True`. Selecting a masked action raises `ValueError`.
 
-### 3.4 Observation space (`Box(53,)`, `float32`)
+### 3.4 Observation space (`Box(83,)`, `float32`, backward-compatible with v1 `73`-float checkpoints)
 
-The observation vector has fixed length `K * EDGE_FEATURES + GLOBAL_FEATURES = 5 * 9 + 8 = 53`
-(padded with zeros when a node has fewer than 5 outgoing edges):
+The observation vector has fixed length `K * EDGE_FEATURES + GLOBAL_FEATURES = 5 * 15 + 8 = 83`
+(padded with zeros when a node has fewer than 5 outgoing edges). Both inference (`StreetPPOSolver`, `evaluate`, `rollout_trace`) and evaluation auto-detect `edge_features` (`13` vs `15`) from the loaded checkpoint via `infer_edge_features()` so existing `73`-float v1 checkpoints continue loading seamlessly:
 
-**Per-edge features (`EDGE_FEATURES = 9`, repeated for `K = 5` slots → 45 values)**
+**Per-edge features (`EDGE_FEATURES = 15`, repeated for `K = 5` slots → 75 values; `0..12` match v1)**
 
 | Offset | Description |
 |---:|---|
@@ -156,30 +147,34 @@ The observation vector has fixed length `K * EDGE_FEATURES + GLOBAL_FEATURES = 5
 | `6` | Revisit flag: `1.0` if `to` was already visited in this episode |
 | `7` | Narrow-road flag: `1.0` if `width < 5.5` m (`0.0` otherwise) |
 | `8` | Normalized width: `clip(width / 15.0, 0, 1)` when known, else `7.5 / 15.0 = 0.5` |
+| `9` | Unknown-width flag: `1.0` if `width` is `NaN` (`0.0` otherwise) |
+| `10` | Post-edge slack fraction: `clip((remain - t - 1.05 * back) / budget, -1, 1)` |
+| `11` | Score of nearest uncollected intermediate POI reachable from `to`: `clip(score / 5.0, 0, 2)` |
+| `12` | Score-weighted POI cluster potential progress rate: `clip((here_pot - pot_to) / max(t, 1e-6), -1, 1)` |
+| `13` | Immediate U-turn flag (`v2`): `1.0` if `to` equals the immediately preceding node `_prev_node` |
+| `14` | Normalized edge visit count (`v2`): `min(edge_visits[edge] / 3.0, 1.0)` |
 
-**Global features (`GLOBAL_FEATURES = 8` → indices `45..52`)**
+**Global features (`GLOBAL_FEATURES = 8` → indices `75..82`)**
 
 | Index | Description |
 |---:|---|
-| `45` | Remaining budget fraction: `remain / budget` |
-| `46` | Slack fraction: `clip((remain - here_back) / budget, 0, 1)` |
-| `47` | Direct-back fraction: `clip(here_back / budget, 0, 1)` |
-| `48` | Time-of-day sine: `sin(2 * pi * minute_of_day / 1440)` |
-| `49` | Time-of-day cosine: `cos(2 * pi * minute_of_day / 1440)` |
-| `50` | Nearest uncollected POI fraction: `clip(here_poi / budget, 0, 1)` (`1.0` if none left) |
-| `51` | Fraction of all POIs collected so far: `collected.mean()` |
-| `52` | Step budget progress: `steps / max_episode_steps` |
+| `75` | Remaining budget fraction: `remain / budget` |
+| `76` | Slack fraction: `clip((remain - here_back) / budget, 0, 1)` |
+| `77` | Direct-back fraction: `clip(here_back / budget, 0, 1)` |
+| `78` | Time-of-day sine: `sin(2 * pi * minute_of_day / 1440)` |
+| `79` | Time-of-day cosine: `cos(2 * pi * minute_of_day / 1440)` |
+| `80` | Nearest uncollected POI fraction: `clip(here_poi / budget, 0, 1)` (`1.0` if none left) |
+| `81` | Fraction of all POIs collected so far: `collected.mean()` |
+| `82` | Step budget progress: `steps / max_episode_steps` |
 
 ### 3.5 Step reward function
 
 Each step moving along edge $e_t$ (duration $\Delta t_{\text{min}} = t / 60$,
 length $\ell_{\text{km}} = \text{length} / 1000$, width $w$) receives:
 
-$$r_t = -0.01 \cdot \Delta t_{\text{min}} + 0.02 \cdot (\text{dist\_poi}(s_t) - \text{dist\_poi}(s_{t+1}))_{\text{min}} + r_{\text{width}}(e_t) - 0.02 \cdot \mathbf{1}_{\text{revisit}} + \text{poi\_score} + 1.0 \cdot \mathbf{1}_{\text{reached } B} - 5.0 \cdot \mathbf{1}_{\text{failed}}$$
+$$r_t = -0.01 \cdot \Delta t_{\text{min}} + 0.02 \cdot (\text{dist\_poi}(s_t) - \text{dist\_poi}(s_{t+1}))_{\text{min}} + r_{\text{width}}(e_t) - c_{\text{rev}} \cdot \mathbf{1}_{\text{revisit}} - c_{\text{uturn}} \cdot \mathbf{1}_{\text{u-turn without new POI}} + \text{poi\_score} + 1.0 \cdot \mathbf{1}_{\text{reached } B} - 5.0 \cdot \mathbf{1}_{\text{failed}}$$
 
-where the potential-based shaping uses the *same* `poi_field` snapshot on both
-endpoints (refreshing `poi_field` only *after* collecting a new POI), and the
-non-positive width penalty $r_{\text{width}}(e_t)$ is:
+where `BusRouteEnv` defaults are $c_{\text{rev}} = 0.02, c_{\text{uturn}} = 0.0$ (matching `StreetACOSolver._walk_ppo_return`), while `ppo_train.py::train()` sets anti-loop training shaping $c_{\text{rev}} = 0.05$ and $c_{\text{uturn}} = 0.15$ (penalizing backtracking `u -> v -> u` when the stop at `v` did not newly collect a POI), potential-based shaping uses the *same* `poi_field` snapshot on both endpoints (refreshing `poi_field` only *after* collecting a new POI), and the non-positive width penalty $r_{\text{width}}(e_t)$ is:
 
 - $w \ge 5.5\text{ m}$: $0$
 - $w < 5.5\text{ m}$: $-1.0 \cdot \ell_{\text{km}} \cdot \left(1 + \frac{5.5 - w}{5.5}\right)$
@@ -187,25 +182,31 @@ non-positive width penalty $r_{\text{width}}(e_t)$ is:
 
 ---
 
-## 4. Policy and value network architecture (`MaskablePPO`)
+## 4. Permutation-Equivariant Policy & Value Architectures (`src/busroute/routing/ppo_policies.py`)
 
-`train()` instantiates `sb3_contrib.MaskablePPO("MlpPolicy", ..., device="cpu")`
-solely as a shell for the actor-critic neural network, Adam optimizer, and `.zip`
-serialization (`model.save` / `MaskablePPO.load`)—it does **not** call SB3's
-`.learn()`.
+Both street-level and waypoint-level models instantiate `sb3_contrib.MaskablePPO`
+with custom `MaskableActorCriticPolicy` subclasses (using `MaskablePPO` as the
+policy shell, optimizer wrapper, and `.zip` serialization format while running our
+explicit episode-batch training loop):
 
-With default `hidden = 128`, `policy_kwargs={"net_arch": {"pi": [128, 128], "vf": [128, 128]}}`
-creates two separate 2-layer `Tanh` MLPs (verified from `checkpoints/ppo_reduced.zip`):
-
-| Network | Layer shapes | Parameters |
-|---|---|---:|
-| Actor (`pi`) | `53 → 128` (`6,784 + 128`), `128 → 128` (`16,384 + 128`), `128 → 5` (`640 + 5`) | **24,069** |
-| Critic (`vf`) | `53 → 128` (`6,784 + 128`), `128 → 128` (`16,384 + 128`), `128 → 1` (`128 + 1`) | **23,553** |
-| **Total** | | **47,622** |
-
-Because the model has only **47,622 parameters** (~195 KB `policy.pth`; ~585 KB
-checkpoint `.zip` with optimizer state), running on CPU avoids host-to-GPU
-transfer overhead that would slow down single-observation rollouts.
+- **`StreetEdgePolicy` (`street-reduced` / `street-full`)**:
+  Instead of a flat MLP over arbitrarily ordered CSR edge slots, a shared
+  per-edge encoder (`Linear -> LayerNorm -> Tanh` × 2) embeds every `[edge_feat_j, global_feat]`
+  pair, computes masked mean + max pooling over valid outgoing edges as intersection
+  context, and scores each edge with a shared logit head—making the policy strictly
+  equivariant to outgoing edge permutation. A separate critic tower pools over the
+  same masked edges to predict `V(s)`.
+- **`WaypointAttentionPolicy` (`poi` mode, `WAYPOINT_CAND_FEATURES = 11`, `use_pairwise_bias=True`)**:
+  Each of the 49 POI candidates has `11` features (adding distance to nearest other
+  uncollected POI, local 5-min uncollected cluster score, and direct score/min), and
+  `WaypointBusEnv._observe()` checks return-to-end feasibility using each candidate's
+  **arrival time slot** rather than the departure slot. When `include_pairwise=True`
+  (default for new v2 training, auto-detected by `infer_waypoint_pairwise()` to preserve
+  compatibility with v1 checkpoints), the observation also appends the normalized `49 × 49`
+  pairwise travel-time matrix (`t(i -> j)`), which a shared candidate encoder + 4-head
+  self-attention block consumes as additive per-head attention bias (`actor_pair_bias`,
+  with collected-POI padding merged into `attn_mask`) before scoring each POI logit and a
+  dedicated `finish` action logit.
 
 ---
 
@@ -215,25 +216,30 @@ Training follows the hierarchy **Epoch > Episode > Step**. Each epoch executes
 three explicit phases:
 
 1. **Phase 1 — Collect complete episodes (`run_episode`)**:
-   Runs `episodes_per_epoch` complete `POI A → POI B` trips with the policy
-   frozen under `torch.no_grad()`, recording `(obs, act, mask, logp, value, reward)`
-   at every step. When an episode ends by reaching `B` or running late
-   (`terminated`), `last_value = 0.0`; only if cut off at `max_episode_steps`
-   (`truncated`) does it bootstrap `last_value = policy.predict_values(obs)`.
+   Runs `episodes_per_epoch` complete trips (with `poi_distance_table` prewarmed
+   across all 5 slots) with the policy frozen under `torch.no_grad()`, recording
+   `(obs, act, mask, logp, value, reward)` at every step. When an episode ends by
+   reaching `B` or running late (`terminated`), `last_value = 0.0`; only if cut
+   off at `max_episode_steps` (`truncated`) does it bootstrap
+   `last_value = policy.predict_values(obs)`.
 2. **Phase 2 — Per-episode GAE (`compute_gae`)**:
    Walks backward from the final step of each episode so POI scores collected
    late in a trip propagate credit back to earlier routing choices:
    $$\delta_t = r_t + \gamma V(s_{t+1}) - V(s_t), \qquad A_t = \delta_t + \gamma \lambda A_{t+1}, \qquad R_t = A_t + V(s_t)$$
    Default `gamma = 0.995` (high because POI rewards arrive over hundreds of
    steps) and `gae_lambda = 0.95`.
-3. **Phase 3 — One-shot PPO-clip update (`update_policy`)**:
+3. **Phase 3 — Stabilized PPO-clip update (`update_policy`)**:
    Concatenates all episodes from the epoch into one batch, normalizes
-   advantages across the batch, and runs `update_passes` (default `6`) shuffled
-   minibatch epochs (`batch_size = 256`, `learning_rate = 3e-4`) optimizing:
-   $$\mathcal{L} = -\mathbb{E}\!\left[\min\!\big(r_t(\theta)\hat{A}_t,\; \text{clip}(r_t(\theta), 1-\epsilon, 1+\epsilon)\hat{A}_t\big)\right] + c_v\,\text{MSE}(V_\theta(s_t), R_t) - c_e\,\mathcal{H}(\pi_\theta(\cdot \mid s_t, \text{mask}_t))$$
-   with `clip_range = 0.2`, `vf_coef = 0.5`, `ent_coef = 0.01`, and gradient
-   norm clipping `max_grad_norm = 0.5`. The batch is then discarded before the
-   next epoch.
+   advantages across the batch, applies linear LR decay (`3e-4 → 3e-5`) and
+   entropy decay with a configurable floor (`ent_coef = 0.02 → min_ent_coef = 0.008`), and runs up to `update_passes` (default `6`)
+   minibatch passes (`batch_size = 256`, `clip_range = 0.2`, `clip_range_vf = 0.2`,
+   `target_kl = 0.03` early stop):
+   - **Return-variance-scaled clipped critic loss**: normalizes squared TD error by
+     `ret_scale = max(std(returns), 1.0)` so `value_loss` stays $O(1)$ while
+     `V(s)` learns in true return units.
+   - **Decoupled actor/critic gradient clipping**: clips `actor_parameters()` and
+     `critic_parameters()` separately at `max_grad_norm = 0.5` so large critic
+     errors never starve policy gradients.
 
 ### Why training is fast on CPU
 
@@ -276,10 +282,50 @@ Results recorded in `results/ppo_reduced.json` (30 fixed evaluation episodes):
 
 | Policy | Mean POI score | Mean POIs | Mean narrow-road distance | Success rate |
 |---|---:|---:|---:|---:|
-| `random` | 17.44 | 3.97 | 91.85 m | 96.7% |
-| `shortest` | 14.52 | 3.30 | 0.00 m | 100.0% |
-| `greedy` | 68.08 | 15.53 | 0.00 m | 100.0% |
-| `ppo` | 65.75 | 15.00 | 0.00 m | 100.0% |
+| `random` | 13.65 | 3.10 | 671.56 m | 93.3% |
+| `shortest` | 11.18 | 2.53 | 0.00 m | 100.0% |
+| `greedy` | 113.66 | 25.87 | 0.62 m | 96.7% |
+| `ppo` | 106.04 | 24.13 | 0.00 m | 100.0% |
+
+> These are 30 fixed random scenarios, not the `H01 → H05` benchmark. On that
+> harder long-haul query the hand-crafted `greedy` edge policy is also stronger
+> than `ppo`; see §6.1.
+
+### 6.1 Positioning and known limitations
+
+PPO is a **fast approximate solver**, not an ALNS replacement. Two limits are
+structural and should be reported as such rather than tuned away:
+
+1. **The waypoint policy is a weak constructor.** On `H01 → H05`, 120 min,
+   `08:00`, the raw deterministic policy (`local_search=False`) scores `91.96`,
+   while a plain greedy insertion (`PoiALNSSolver._repair` from
+   `problem.direct`) scores `114.03` in ~0.3 s. The policy is still well above
+   `random` (~57 on the waypoint eval set) but does not discover the dense
+   routes a constructive insertion heuristic finds.
+2. **Local search does most of the heavy lifting.** `_polish_route` lifts the
+   raw policy from `91.96` to ~`110`; applying the *same* polish to the greedy
+   insertion reaches ~`118.6`. ALNS with 100 ruin-and-recreate iterations
+   reaches ~`123`. Destroy-and-repair can drop a badly chosen POI;
+   `_polish_route` can only reorder/insert, so a weak seed stays weak.
+
+Consequently:
+
+- In `poi` mode, use `alns`/`vns`/`aco` when maximum POI score is the objective.
+  In `street-*` mode, PPO is currently second behind `aco` (see §7), so the
+  "PPO is last" reading only holds for `poi`.
+- Use `ppo` when solve time matters: ~`1–4 s` vs ~`12–35 s` for the
+  metaheuristics, at ~`90%` of the `poi` score.
+- Do **not** expect more reward shaping or more `--ppo-rollouts` to close the
+  gap; the gap is the constructor/local-search architecture, not a
+  hyperparameter.
+
+**Best-of-N selection rule.** `PoiPPOSolver` polishes *each* rollout and ranks
+the polished routes with `PoiACOSolver._result_key`. Ranking raw rollouts first
+and polishing only the winner is a bug: local search lifts seeds by different
+amounts, so `--ppo-rollouts 8` could score *lower* than `--ppo-rollouts 1`
+(observed `105.59` vs `109.67`). After the fix the trend is monotonic
+(`109.67 → 109.80 → 110.05` for `N = 1, 2, 8`), and the `H01 → H05` `poi` row
+improves from `24 POIs / 105.59` to `25 POIs / 110.05`.
 
 ---
 
@@ -348,17 +394,30 @@ python scripts/visualize_ppo.py
 python scripts/visualize_ppo.py --start P001 --end P010 --seed 0 --out results/ppo_p001_p010.html
 ```
 
-### `3 × 5` Matrix Evaluation & Full-Graph / POI PPO Checkpoints
+### `3 × 5` Matrix Evaluation, Inference Enhancements & v2 Retraining
 
 - **`poi` PPO (`scripts/ppo_waypoint_train.py`, `src/busroute/routing/ppo_waypoint.py`)**:
-  trains `MaskablePPO` on `WaypointBusEnv` (49 POI waypoint actions + finish action) and
-  evaluates deterministically over `RoadProblem` via `PoiPPOSolver` (`infer_waypoint_route`), saving to
-  `checkpoints/ppo_waypoint_reduced.zip`. Recorded 30-episode evaluation (`results/ppo_waypoint_reduced.json`, 80 epochs × 64 eps): PPO achieves **102.77** mean POI score (`23.40` POIs, `0.00 m` narrow, `100%` success), outperforming waypoint `greedy` (**100.66**, `22.90` POIs).
-- **`street-full` PPO (`scripts/ppo_train.py --graph full`)**:
-  trains `MaskablePPO` directly on the unreduced 93,751-node base graph (`data/stage1/`),
-  saving to `checkpoints/ppo_full.zip`. Recorded 30-episode evaluation (`results/ppo_full.json`, 50 epochs × 20 eps): PPO achieves **67.51** mean POI score (`15.40` POIs, `7.65 m` narrow, `100%` success), compared with `greedy` (**67.94**, `15.50` POIs, `0.00 m` narrow).
-- **ACO Reward Alignment & Street-Full Optimization**: both `PoiACOSolver` (`road_metaheuristics.py`) and `StreetACOSolver` (`edge_metaheuristics.py`) optimize the exact `WaypointBusEnv` / `BusRouteEnv` episode return, sharing `BaseRouteSolver` (`base.py`) with all other solvers. On `street-reduced` and `street-full`, `StreetACOSolver` pairs exact `BusRouteEnv` return ranking (using `GraphData.poi_distance_table`, cached cycle-prune ranks, and O(1) `slot_of` lookup) with a scale-invariant, severity-weighted narrow-avoiding transition desirability (`_ppo_step_desirability`).
-- **`3 × 5` Comparison (`scripts/evaluate_algorithms.py --mode all`)**: benchmarks
-  `[poi, street-reduced, street-full] × [dijkstra, alns, vns, aco, ppo]` using
-  `--poi-checkpoint`, `--reduced-checkpoint`, `--full-checkpoint`, and optional `--workers N`
-  (default `1`).
+  trains `MaskablePPO` on `WaypointBusEnv` (49 POI waypoint actions + finish action) with `WaypointAttentionPolicy` (`use_pairwise_bias=True` for new v2 runs, auto-detected from checkpoint shape). At inference, `PoiPPOSolver` (`local_search=True`, `temperature=1.2`) runs Best-of-N temperature-ladder rollouts, **polishes every rollout**, then ranks the polished routes (`PoiACOSolver._result_key`). The polish is `_polish_route`: 2-opt segment reversal, 1-point relocation, 1-swap with unused candidates, and greedy repair. On the current checkpoint, 30 fixed evaluation episodes reach **120.00** mean score (`27.30` POIs, `100%` success) at `nr=1` (`results/ppo_waypoint_reduced.json`). Note that these are random scenarios; see §6.1 for the harder `H01 → H05` result and the structural limits.
+- **Street PPO (`scripts/ppo_train.py`, `src/busroute/routing/ppo_train.py`)**:
+  trains `MaskablePPO` on `BusRouteEnv` (`data/stage1_reduced/` → `checkpoints/ppo_reduced.zip`; `--graph full` → `checkpoints/ppo_full.zip`). At inference, `StreetPPOSolver` (`anti_loop=True`, `temperature=1.35`, `prune_cycles=True`) auto-detects legacy `13`-feature vs `15`-feature checkpoints, masks out directed edges already traversed since the last newly collected POI (plus non-POI U-turns on stochastic rollouts `1..N-1` while sampling across a linear `1.0 → temperature` ladder), and prunes zero-POI cycles. With inference upgrades on the existing `100×100` v1 checkpoints, 30-episode deterministic (`nr=1`) evaluation improves to **111.32** (`25.33` POIs, `100%` success) on `street-reduced` and **105.59** (`24.03` POIs, `93.3%` success, `0.0 m` narrow) on `street-full`.
+- **Live `3 × 5` benchmark (`H01 → H05`, 120 min, `08:00`, `--workers 4 --ppo-rollouts 8`, current checkpoints)**:
+  cells are `POIs / score`; PPO solve time in parentheses:
+
+  | mode | `ppo` | `alns` | `vns` | `aco` |
+  |---|---:|---:|---:|---:|
+  | `poi` | **25 / 110.05** (3.1 s) | 27 / 118.74 | 27 / 118.74 | 26 / 114.03 |
+  | `street-reduced` | 20 / 87.29 (4.0 s) | 16 / 70.16 | 16 / 70.16 | 23 / 100.69 |
+  | `street-full` | 21 / 92.05 (4.3 s) | 16 / 70.16 | 16 / 70.16 | 24 / 105.05 |
+
+  The `poi` row is the value after the Best-of-N fix; before it, the same command
+  reported `24 / 105.59`. Street rows are unaffected (that solver has no
+  pre-polish ranking step). PPO is the fastest `poi` solver but ranks fourth on
+  score — see §6.1. The street `alns`/`vns` rows (16 POIs, ~70 score) also look
+  anomalous versus `aco` on the same scenario and are worth a separate
+  investigation.
+- **Optional v2 Retraining Commands** (uses `EDGE_FEATURES = 15`, `revisit_penalty = 0.05`, `u_turn_penalty = 0.15`, `use_pairwise_bias = True`, `--min-ent-coef 0.008`):
+  ```bash
+  python scripts/ppo_waypoint_train.py --epochs 100 --episodes-per-epoch 100 --min-ent-coef 0.008
+  python scripts/ppo_train.py --graph reduced --epochs 100 --episodes-per-epoch 100 --min-ent-coef 0.008
+  python scripts/ppo_train.py --graph full --epochs 100 --episodes-per-epoch 100 --min-ent-coef 0.008
+  ```
