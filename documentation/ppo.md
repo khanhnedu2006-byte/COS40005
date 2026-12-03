@@ -421,3 +421,29 @@ python scripts/visualize_ppo.py --start P001 --end P010 --seed 0 --out results/p
   python scripts/ppo_train.py --graph reduced --epochs 100 --episodes-per-epoch 100 --min-ent-coef 0.008
   python scripts/ppo_train.py --graph full --epochs 100 --episodes-per-epoch 100 --min-ent-coef 0.008
   ```
+
+---
+
+## 10. Pairwise training (`scripts/ppo_pairwise_train.py`)
+
+Teacher's recipe: one specialist per `(origin, destination, start time)` instead of one generalist.
+`train_pair()` in `ppo_train.py` fixes O, D, start minute and a **2 h budget (7200 s)**; every episode
+restarts from O and ends on (1) reaching D or (2) `--max-steps` (default 512; 256–512), or running over budget.
+It runs **1024 episodes** (a PPO update every 16), collects the travel time (`elapsed_min`) of every
+episode that reaches D, and reports **min / max** next to the Dijkstra direct time.
+
+```bash
+python scripts/ppo_pairwise_train.py --pairs P001:P010 --times 08:00          # pilot
+python scripts/ppo_pairwise_train.py --pairs all --workers 11                  # 49*48 pairs x 5 times
+```
+
+- Start times default to the 5 slot representatives `08:00,11:15,14:30,17:45,20:30`.
+- Output is JSONL (`results/ppo_pairwise.jsonl`), one row per job, **resumable** (finished keys are skipped).
+  Pairs whose direct time x 1.05 exceeds the budget are recorded as `infeasible`.
+- `--device auto|cpu|cuda` moves only the PPO update to the device; episodes always run on a CPU copy of the
+  policy (the env is CPU-bound and batch-1 forward passes are slower on GPU). With `--workers > 1` use CPU.
+- Torch is pinned to 1 thread: batch-1 inference with 12 threads was ~7x slower (137 s vs 19 s per 32 episodes).
+- Pilot P001 -> P010 @ 08:00 (12 threads, before pinning): direct 12.8 min, min 97.8 / max 120.0 min,
+  1024/1024 reached D. The reward favours POI score, so routes fill the whole budget; min/max is the spread
+  of explored routes, not a shortest-path estimate.
+- Step-by-step instructions for another machine: `documentation/ppo_pairwise_howto.md`.

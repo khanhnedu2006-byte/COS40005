@@ -114,6 +114,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Ngưỡng KL ước lượng để dừng sớm minibatch mỗi epoch (mặc định: 0.03; <=0 để tắt).",
     )
     ap.add_argument(
+        "--device",
+        default="auto",
+        help="Thiết bị cho pha cập nhật PPO: auto (CUDA nếu có), cpu hoặc cuda. Episode luôn chạy trên CPU.",
+    )
+    ap.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -162,6 +167,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
         checkpoint=checkpoint,
         verbose=args.verbose,
+        device=args.device,
     )
     report = []
     if args.eval_count:

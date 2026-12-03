@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import json
 import math
+import time
+import zlib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -38,7 +40,7 @@ from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import DummyVecEnv
 
 from busroute.graph.ab_estimator import PARAMS_FILE, SLOTS
-from busroute.routing.base import RoadDatasetSpec, RouteRequest
+from busroute.routing.base import RoadDatasetSpec, RouteRequest, format_minute_hhmm
 from busroute.routing.edge_metaheuristics import (
     EdgeWalk,
     StreetACOSolver,
@@ -67,6 +69,7 @@ def run_episode(
     seed: int | None = None,
     verbose: bool = False,
     log: Callable[[str], None] = print,
+    options: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Chạy MỘT episode trọn vẹn với chính sách hiện tại và trả về toàn bộ quỹ đạo.
 
@@ -82,12 +85,14 @@ def run_episode(
         seed: Seed tùy chọn cho ``env.reset()`` để tái lập kịch bản A -> B.
         verbose: Nếu ``True``, in từng step (nút, tên đường, bề rộng, phần thưởng).
         log: Hàm ghi log nhận một chuỗi (mặc định ``print``).
+        options: Tùy chọn ghi đè cho ``env.reset`` (``start``, ``end``, ``start_minute``,
+            ``budget_s``) để cố định kịch bản, dùng cho huấn luyện theo từng cặp.
 
     Returns:
         Dictionary chứa danh sách ``obs``, ``act``, ``mask``, ``logp``, ``value``,
         ``reward``, cùng ``last_value`` (giá trị mồi) và ``info`` tổng kết episode.
     """
-    obs, reset_info = env.reset(seed=seed)
+    obs, reset_info = env.reset(seed=seed, options=options)
     if verbose:
         log(
             f"  [start] {reset_info['start_name']} -> {reset_info['end_name']} "
@@ -186,14 +191,15 @@ def update_policy(
     theo phương sai return để tránh gradient critic lớn làm nghẹt cập nhật policy.
     """
     policy = model.policy
-    obs = torch.as_tensor(batch["obs"], dtype=torch.float32)
-    act = torch.as_tensor(batch["act"], dtype=torch.long)
-    masks = torch.as_tensor(batch["mask"], dtype=torch.bool)
-    old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32)
-    adv = torch.as_tensor(batch["adv"], dtype=torch.float32)
-    ret = torch.as_tensor(batch["ret"], dtype=torch.float32)
+    dev = next(policy.parameters()).device  # lô dữ liệu theo thiết bị của mạng (CPU hoặc CUDA)
+    obs = torch.as_tensor(batch["obs"], dtype=torch.float32, device=dev)
+    act = torch.as_tensor(batch["act"], dtype=torch.long, device=dev)
+    masks = torch.as_tensor(batch["mask"], dtype=torch.bool, device=dev)
+    old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32, device=dev)
+    adv = torch.as_tensor(batch["adv"], dtype=torch.float32, device=dev)
+    ret = torch.as_tensor(batch["ret"], dtype=torch.float32, device=dev)
     old_val = (
-        torch.as_tensor(batch["val"], dtype=torch.float32)
+        torch.as_tensor(batch["val"], dtype=torch.float32, device=dev)
         if "val" in batch
         else None
     )
@@ -231,7 +237,7 @@ def update_policy(
     for _ in range(update_passes):
         if stop_early:
             break
-        for idx in torch.randperm(n).split(batch_size):
+        for idx in torch.randperm(n, device=dev).split(batch_size):
             value, logp, entropy = policy.evaluate_actions(
                 obs[idx], act[idx], action_masks=masks[idx]
             )
@@ -284,6 +290,102 @@ def update_policy(
     return stats
 
 
+def resolve_device(device: str | torch.device = "auto") -> torch.device:
+    """Chọn thiết bị học: ``auto`` = CUDA nếu có, ngược lại CPU.
+
+    Chỉ pha cập nhật PPO chạy trên thiết bị này; pha thu thập episode luôn ở CPU
+    (môi trường bị giới hạn bởi CPU và suy luận từng step với batch 1 chậm hơn trên GPU).
+    """
+    if isinstance(device, torch.device):
+        return device
+    name = str(device).lower()
+    if name == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dev = torch.device(name)
+    if dev.type == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError("--device cuda được yêu cầu nhưng torch.cuda.is_available() là False")
+    return dev
+
+
+def _build_model(
+    graph: GraphData,
+    env: BusRouteEnv,
+    env_kwargs: dict[str, Any],
+    *,
+    hidden: int,
+    learning_rate: float,
+    seed: int,
+    device: torch.device,
+) -> MaskablePPO:
+    """Tạo ``MaskablePPO`` với ``StreetEdgePolicy`` bất biến hoán vị trên ``device``."""
+    return MaskablePPO(
+        StreetEdgePolicy,
+        DummyVecEnv([lambda: BusRouteEnv(graph, **env_kwargs)]),
+        learning_rate=learning_rate,
+        policy_kwargs={
+            "hidden_dim": hidden,
+            "edge_features": env.edge_features,
+            "global_features": GLOBAL_FEATURES,
+        },
+        seed=seed,
+        device=device,
+    )
+
+
+def _rollout_policy_for(
+    model: MaskablePPO,
+    graph: GraphData,
+    env: BusRouteEnv,
+    env_kwargs: dict[str, Any],
+    *,
+    hidden: int,
+    learning_rate: float,
+    seed: int,
+) -> Any:
+    """Bản sao CPU của chính sách để thu thập episode; trên CPU dùng luôn ``model.policy``."""
+    if next(model.policy.parameters()).device.type == "cpu":
+        return model.policy
+    cpu_model = _build_model(
+        graph,
+        env,
+        env_kwargs,
+        hidden=hidden,
+        learning_rate=learning_rate,
+        seed=seed,
+        device=torch.device("cpu"),
+    )
+    cpu_model.policy.load_state_dict(model.policy.state_dict())
+    return cpu_model.policy
+
+
+def _sync_rollout_policy(model: MaskablePPO, rollout_policy: Any) -> None:
+    """Chép trọng số vừa học (GPU) sang bản CPU dùng để thu thập; no-op khi cùng một mạng."""
+    if rollout_policy is not model.policy:
+        rollout_policy.load_state_dict(model.policy.state_dict())
+
+
+def _episodes_to_batch(
+    episodes: Sequence[dict[str, Any]], gamma: float, gae_lambda: float
+) -> dict[str, np.ndarray]:
+    """Pha 2: GAE cho từng episode rồi gộp cả lô thành một dict mảng."""
+    parts: dict[str, list[np.ndarray]] = {
+        k: [] for k in ("obs", "act", "mask", "logp", "adv", "ret", "val")
+    }
+    for ep in episodes:
+        adv, ret = compute_gae(ep["reward"], ep["value"], ep["last_value"], gamma, gae_lambda)
+        for k, v in (
+            ("obs", ep["obs"]),
+            ("act", ep["act"]),
+            ("mask", ep["mask"]),
+            ("logp", ep["logp"]),
+            ("adv", adv),
+            ("ret", ret),
+            ("val", ep["value"]),
+        ):
+            parts[k].append(np.asarray(v))
+    return {k: np.concatenate(v) for k, v in parts.items()}
+
+
 def train(
     graph: GraphData,
     epochs: int = 100,
@@ -305,27 +407,32 @@ def train(
     checkpoint: Path | None = CHECKPOINT,
     verbose: bool = False,
     log: Callable[[str], None] = print,
+    device: str | torch.device = "auto",
     **env_kwargs: Any,
 ) -> MaskablePPO:
-    """Huấn luyện PPO theo phân cấp epoch > episode > step với kiến trúc bất biến hoán vị."""
+    """Huấn luyện PPO theo phân cấp epoch > episode > step với kiến trúc bất biến hoán vị.
+
+    ``device`` chỉ áp dụng cho pha cập nhật (xem ``resolve_device``); episode luôn chạy trên CPU.
+    """
     for slot in SLOTS:
         graph.poi_distance_table(slot)
+    dev = resolve_device(device)
     train_env_kwargs = dict(env_kwargs)
     train_env_kwargs.setdefault("revisit_penalty", 0.05)
     train_env_kwargs.setdefault("u_turn_penalty", 0.15)
     env = BusRouteEnv(graph, **train_env_kwargs)
     # MaskablePPO dùng kiến trúc StreetEdgePolicy bất biến thứ tự cạnh.
-    model = MaskablePPO(
-        StreetEdgePolicy,
-        DummyVecEnv([lambda: BusRouteEnv(graph, **train_env_kwargs)]),
+    model = _build_model(
+        graph,
+        env,
+        train_env_kwargs,
+        hidden=hidden,
         learning_rate=learning_rate,
-        policy_kwargs={
-            "hidden_dim": hidden,
-            "edge_features": env.edge_features,
-            "global_features": GLOBAL_FEATURES,
-        },
         seed=seed,
-        device="cpu",
+        device=dev,
+    )
+    rollout_policy = _rollout_policy_for(
+        model, graph, env, train_env_kwargs, hidden=hidden, learning_rate=learning_rate, seed=seed
     )
     rng = np.random.default_rng(seed)
     total_steps = 0
@@ -343,7 +450,7 @@ def train(
         for k in range(1, episodes_per_epoch + 1):
             ep = run_episode(
                 env,
-                model.policy,
+                rollout_policy,
                 seed=int(rng.integers(2**31)),
                 verbose=verbose,
                 log=log,
@@ -358,24 +465,7 @@ def train(
                 f"{'reached B' if i['success'] else 'FAILED'}"
             )
         # ---- Pha 2: GAE cho từng episode rồi gộp thành một lô ----
-        parts: dict[str, list[np.ndarray]] = {
-            k: [] for k in ("obs", "act", "mask", "logp", "adv", "ret", "val")
-        }
-        for ep in episodes:
-            adv, ret = compute_gae(
-                ep["reward"], ep["value"], ep["last_value"], gamma, gae_lambda
-            )
-            for k, v in (
-                ("obs", ep["obs"]),
-                ("act", ep["act"]),
-                ("mask", ep["mask"]),
-                ("logp", ep["logp"]),
-                ("adv", adv),
-                ("ret", ret),
-                ("val", ep["value"]),
-            ):
-                parts[k].append(np.asarray(v))
-        batch = {k: np.concatenate(v) for k, v in parts.items()}
+        batch = _episodes_to_batch(episodes, gamma, gae_lambda)
         total_steps += len(batch["act"])
         # ---- Pha 3: học một lượt trên cả lô ----
         stats = update_policy(
@@ -390,6 +480,7 @@ def train(
             clip_range_vf=clip_range_vf,
             target_kl=target_kl,
         )
+        _sync_rollout_policy(model, rollout_policy)
         log(
             f"  -> learn: {len(episodes)} episodes, {len(batch['act'])} steps (total {total_steps}) | "
             f"mean poi_score={np.mean([e['info']['score'] for e in episodes]):.2f} "
@@ -397,13 +488,180 @@ def train(
             f"pi_loss={stats['policy_loss']:.3f} value_loss={stats['value_loss']:.3f} "
             f"kl={stats['approx_kl']:.4f} ent={stats['entropy']:.3f}"
         )
+    if dev.type != "cpu":
+        model.policy.to("cpu")  # checkpoint luôn nạp được bằng device="cpu"
     if checkpoint is not None:
         Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
         model.save(checkpoint)
     return model
 
 
-# ---------------------------------------------------------------- baselines
+PAIR_BUDGET_S = 7200.0  # ngân sách cố định 2 giờ cho huấn luyện theo cặp
+PAIR_EPISODES = 1024
+PAIR_MAX_STEPS = 512
+
+
+def pair_direct_minutes(graph: GraphData, start: str, end: str, start_minute: int) -> float:
+    """Thời gian đi thẳng ngắn nhất (phút) A -> B theo khung giờ xuất phát; ``inf`` nếu không tới."""
+    a, b = graph.point_by_id[start][0], graph.point_by_id[end][0]
+    if a == b:
+        return math.inf
+    return float(graph.to_target(slot_of(start_minute), b)[a]) / 60.0
+
+
+def pair_feasible(
+    graph: GraphData,
+    start: str,
+    end: str,
+    start_minute: int,
+    budget_s: float = PAIR_BUDGET_S,
+    margin: float = 1.05,
+) -> bool:
+    """Cặp (A, B) khả thi nếu đường thẳng nhân hệ số an toàn của env vẫn nằm trong ngân sách."""
+    direct = pair_direct_minutes(graph, start, end, start_minute) * 60.0
+    return math.isfinite(direct) and margin * direct <= budget_s
+
+
+def train_pair(
+    graph: GraphData,
+    start: str,
+    end: str,
+    start_minute: int,
+    *,
+    episodes: int = PAIR_EPISODES,
+    budget_s: float = PAIR_BUDGET_S,
+    max_steps: int = PAIR_MAX_STEPS,
+    episodes_per_update: int = 16,
+    update_passes: int = 6,
+    batch_size: int = 256,
+    learning_rate: float = 3e-4,
+    gamma: float = 0.995,
+    gae_lambda: float = 0.95,
+    clip_range: float = 0.2,
+    clip_range_vf: float = 0.2,
+    ent_coef: float = 0.02,
+    min_ent_coef: float = 0.008,
+    vf_coef: float = 0.5,
+    max_grad_norm: float = 0.5,
+    target_kl: float | None = 0.03,
+    hidden: int = 128,
+    seed: int = 0,
+    init_checkpoint: str | Path | None = None,
+    checkpoint: Path | None = None,
+    device: str | torch.device = "cpu",
+    log: Callable[[str], None] = lambda *_: None,
+    **env_kwargs: Any,
+) -> dict[str, Any]:
+    """Huấn luyện PPO cho MỘT cặp cố định (start, end, giờ xuất phát, ngân sách).
+
+    Mỗi episode khởi động lại từ ``start`` với cùng ngân sách và kết thúc khi (1) tới ``end``
+    hoặc (2) hết ``max_steps`` (hoặc quá ngân sách). Chạy đúng ``episodes`` episode, cứ
+    ``episodes_per_update`` episode thì học một lượt. Thời gian di chuyển của mọi episode tới
+    được đích được thu thập để trả về min/max.
+
+    Returns:
+        Dict gồm ``min_min``/``max_min``/``mean_min`` (phút, ``None`` nếu không episode nào tới
+        đích), ``n_success``, ``n_episodes``, ``travel_times_min``, ``direct_min``, ``status``.
+    """
+    if episodes < 1 or episodes_per_update < 1:
+        raise ValueError("episodes and episodes_per_update must be positive")
+    t0 = time.perf_counter()
+    for slot in SLOTS:
+        graph.poi_distance_table(slot)
+    dev = resolve_device(device)
+    train_env_kwargs = dict(env_kwargs)
+    train_env_kwargs.setdefault("revisit_penalty", 0.05)
+    train_env_kwargs.setdefault("u_turn_penalty", 0.15)
+    train_env_kwargs["max_episode_steps"] = max_steps
+    env = BusRouteEnv(graph, **train_env_kwargs)
+    if init_checkpoint is not None:
+        model = MaskablePPO.load(str(init_checkpoint), device=dev)
+        for group in model.policy.optimizer.param_groups:
+            group["lr"] = learning_rate
+    else:
+        model = _build_model(
+            graph,
+            env,
+            train_env_kwargs,
+            hidden=hidden,
+            learning_rate=learning_rate,
+            seed=seed,
+            device=dev,
+        )
+    rollout_policy = _rollout_policy_for(
+        model, graph, env, train_env_kwargs, hidden=hidden, learning_rate=learning_rate, seed=seed
+    )
+    options = {"start": start, "end": end, "start_minute": int(start_minute), "budget_s": budget_s}
+    rng = np.random.default_rng(seed)
+    n_updates = math.ceil(episodes / episodes_per_update)
+    ent_floor = min(float(min_ent_coef), float(ent_coef))
+    travel: list[float] = []
+    scores: list[float] = []
+    done_eps = 0
+    for u in range(n_updates):
+        progress = u / max(n_updates, 1)
+        for group in model.policy.optimizer.param_groups:
+            group["lr"] = learning_rate * (1.0 - 0.9 * progress)
+        ent_now = ent_coef + (ent_floor - ent_coef) * progress
+        batch_eps: list[dict[str, Any]] = []
+        for _ in range(min(episodes_per_update, episodes - done_eps)):
+            ep = run_episode(
+                env, rollout_policy, seed=int(rng.integers(2**31)), options=options
+            )
+            batch_eps.append(ep)
+            info = ep["info"]
+            scores.append(float(info["score"]))
+            if info["success"]:
+                travel.append(float(info["elapsed_min"]))
+        done_eps += len(batch_eps)
+        batch = _episodes_to_batch(batch_eps, gamma, gae_lambda)
+        stats = update_policy(
+            model,
+            batch,
+            update_passes,
+            batch_size,
+            clip_range,
+            ent_now,
+            vf_coef,
+            max_grad_norm,
+            clip_range_vf=clip_range_vf,
+            target_kl=target_kl,
+        )
+        _sync_rollout_policy(model, rollout_policy)
+        log(
+            f"  {start}->{end} @{format_minute_hhmm(int(start_minute))} update {u + 1}/{n_updates} "
+            f"episodes={done_eps} success={len(travel)} ent={stats['entropy']:.3f}"
+        )
+    if dev.type != "cpu":
+        model.policy.to("cpu")
+    if checkpoint is not None:
+        Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
+        model.save(checkpoint)
+    return {
+        "status": "ok" if travel else "no_success",
+        "start": start,
+        "end": end,
+        "start_minute": int(start_minute),
+        "slot": slot_of(start_minute),
+        "budget_min": budget_s / 60.0,
+        "max_steps": max_steps,
+        "direct_min": pair_direct_minutes(graph, start, end, start_minute),
+        "n_episodes": done_eps,
+        "n_success": len(travel),
+        "min_min": min(travel) if travel else None,
+        "max_min": max(travel) if travel else None,
+        "mean_min": float(np.mean(travel)) if travel else None,
+        "mean_score": float(np.mean(scores)) if scores else 0.0,
+        "travel_times_min": travel,
+        "elapsed_s": time.perf_counter() - t0,
+    }
+
+
+def pair_seed(base_seed: int, start: str, end: str, start_minute: int) -> int:
+    """Seed ổn định cho một (cặp, giờ) để chạy lại cho cùng kết quả bất kể thứ tự/số worker."""
+    return (base_seed + zlib.crc32(f"{start}|{end}|{start_minute}".encode())) % (2**31)
+
+
 def _pick_random(
     obs: np.ndarray, mask: np.ndarray, rng: np.random.Generator, _model: Any
 ) -> int:
