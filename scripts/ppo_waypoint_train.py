@@ -79,6 +79,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(REDUCED_DIR),
         help="Thư mục chứa đồ thị rút gọn.",
     )
+    ap.add_argument(
+        "--hidden",
+        type=int,
+        default=128,
+        help="Số chiều ẩn của bộ mã hóa self-attention POI (mặc định: 128).",
+    )
+    ap.add_argument(
+        "--lr",
+        type=float,
+        default=3e-4,
+        help="Tốc độ học ban đầu cho Adam trước khi suy giảm tuyến tính (mặc định: 3e-4).",
+    )
+    ap.add_argument(
+        "--ent-coef",
+        type=float,
+        default=0.02,
+        help="Hệ số thưởng entropy ban đầu (mặc định: 0.02).",
+    )
+    ap.add_argument(
+        "--min-ent-coef",
+        type=float,
+        default=0.008,
+        help="Ngưỡng sàn hệ số thưởng entropy cuối huấn luyện (mặc định: 0.008).",
+    )
+    ap.add_argument(
+        "--target-kl",
+        type=float,
+        default=0.03,
+        help="Ngưỡng KL ước lượng để dừng sớm minibatch mỗi epoch (mặc định: 0.03; <=0 để tắt).",
+    )
     ap.add_argument("-v", "--verbose", action="store_true", help="In chi tiết từng step.")
     return ap
 
@@ -105,6 +135,11 @@ def main(argv: list[str] | None = None) -> None:
         episodes_per_epoch=args.episodes_per_epoch,
         update_passes=args.update_passes,
         batch_size=args.batch_size,
+        learning_rate=args.lr,
+        ent_coef=args.ent_coef,
+        min_ent_coef=args.min_ent_coef,
+        target_kl=args.target_kl if args.target_kl > 0 else None,
+        hidden=args.hidden,
         seed=args.seed,
         checkpoint=Path(args.checkpoint),
         verbose=args.verbose,

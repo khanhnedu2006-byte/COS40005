@@ -131,6 +131,7 @@ def test_compare_algorithms_all_five_with_ppo_checkpoint(
         checkpoint=synthetic_road_env["checkpoint"],
         iterations=10,
         seed=7,
+        ppo_rollouts=1,  # find_route dùng 1 rollout tất định; so khớp cần cùng cấu hình.
         nodes_path=synthetic_road_env["nodes_path"],
         edges_path=synthetic_road_env["edges_path"],
         widths_path=synthetic_road_env["widths_path"],
@@ -357,6 +358,7 @@ def test_cli_json_csv_export_and_custom_checkpoint(
         ["--start", "H01", "--end", "H02", "--budget-min", "60", "--algorithms", "invalid_alg"],
         ["--start", "H01", "--end", "H02", "--budget-min", "60", "--mode", "invalid_mode"],
         ["--start", "H01", "--end", "H02", "--budget-min", "60", "--workers", "0"],
+        ["--start", "H01", "--end", "H02", "--budget-min", "60", "--ppo-rollouts", "0"],
         ["--start", "H01", "--end", "H02", "--budget-min", "60", "--reduced-checkpoint", "nonexistent_ckpt.zip"],
         ["--start", "H01", "--end", "H02", "--budget-min", "60", "--poi-checkpoint", "nonexistent_wp.zip"],
         ["--start", "H01", "--end", "H02", "--budget-min", "60", "--full-checkpoint", "nonexistent_full.zip"],
@@ -421,6 +423,8 @@ def test_mode_aliases_and_3x5_matrix(
             "5",
             "--workers",
             "2",
+            "--ppo-rollouts",
+            "3",
             "--nodes",
             str(synthetic_road_env["nodes_path"]),
             "--edges",
@@ -439,6 +443,7 @@ def test_mode_aliases_and_3x5_matrix(
     assert "poi" in out and "street-reduced" in out and "street-full" in out
     payload = json.loads(json_out.read_text(encoding="utf-8"))
     assert payload["config"]["workers"] == 2
+    assert payload["config"]["ppo_rollouts"] == 3
     assert len(payload["results"]) == 15
     assert all(row["status"] == "ok" for row in payload["results"])
     assert [

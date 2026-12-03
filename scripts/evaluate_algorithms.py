@@ -127,6 +127,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Hệ số dự phòng thời gian về B cho chế độ street-* (mặc định: 1.05).",
     )
     parser.add_argument(
+        "--ppo-rollouts",
+        type=int,
+        default=16,
+        help="Số rollout đánh giá PPO mỗi truy vấn (mặc định 16; 1 = tất định; >1 = 1 tất định + (N-1) ngẫu nhiên có mask, chọn tốt nhất).",
+    )
+    parser.add_argument(
         "--nodes",
         default=str(DEFAULT_NODES),
         help="Đường dẫn Parquet bảng nút đường cơ sở.",
@@ -219,6 +225,8 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.workers < 1:
         parser.exit(2, "error: --workers must be >= 1\n")
+    if args.ppo_rollouts < 1:
+        parser.exit(2, "error: --ppo-rollouts must be >= 1\n")
 
     explicit_poi_ckpt = args.poi_checkpoint is not None
     poi_ckpt = Path(args.poi_checkpoint) if explicit_poi_ckpt else DEFAULT_POI_CHECKPOINT
@@ -262,6 +270,7 @@ def main(argv: list[str] | None = None) -> None:
             seed=args.seed,
             workers=args.workers,
             safety_margin=args.safety_margin,
+            ppo_rollouts=args.ppo_rollouts,
             nodes_path=args.nodes,
             edges_path=args.edges,
             widths_path=args.widths,

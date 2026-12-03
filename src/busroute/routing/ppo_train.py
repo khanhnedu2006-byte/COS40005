@@ -37,16 +37,22 @@ import torch
 from sb3_contrib import MaskablePPO
 from stable_baselines3.common.vec_env import DummyVecEnv
 
-from busroute.graph.ab_estimator import PARAMS_FILE
+from busroute.graph.ab_estimator import PARAMS_FILE, SLOTS
 from busroute.routing.base import RoadDatasetSpec, RouteRequest
-from busroute.routing.edge_metaheuristics import EdgeWalk, StreetBaseSolver, StreetContext
+from busroute.routing.edge_metaheuristics import (
+    EdgeWalk,
+    StreetACOSolver,
+    StreetBaseSolver,
+    StreetContext,
+)
 from busroute.routing.ppo_env import (
-    EDGE_FEATURES,
     GLOBAL_FEATURES,
     REDUCED_DIR,
     BusRouteEnv,
     GraphData,
+    infer_edge_features,
 )
+from busroute.routing.ppo_policies import StreetEdgePolicy, sample_masked_action
 from busroute.routing.road_dijkstra import road_widths
 from busroute.routing.road_graph import NoRoadRouteError
 from busroute.utils.timeslots import slot_of
@@ -170,22 +176,14 @@ def update_policy(
     ent_coef: float,
     vf_coef: float,
     max_grad_norm: float,
+    *,
+    clip_range_vf: float = 0.2,
+    target_kl: float | None = 0.03,
 ) -> dict[str, float]:
     """Pha 3: học MỘT LƯỢT trên toàn bộ lô episode bằng hàm mục tiêu PPO-clip.
 
-    Args:
-        model: Thực thể ``MaskablePPO`` chứa mạng chính sách, value và optimizer.
-        batch: Lô dữ liệu gộp từ các episode gồm ``obs``, ``act``, ``mask``,
-            ``logp``, ``adv``, ``ret``.
-        update_passes: Số lượt duyệt qua toàn bộ lô dữ liệu.
-        batch_size: Kích thước mỗi minibatch khi cập nhật gradient.
-        clip_range: Ngưỡng cắt tỉ số xác suất ``[1 - clip, 1 + clip]`` của PPO.
-        ent_coef: Hệ số thưởng entropy khuyến khích khám phá.
-        vf_coef: Trọng số hàm mất mát của value network.
-        max_grad_norm: Ngưỡng cắt chuẩn gradient để tránh bùng nổ cập nhật.
-
-    Returns:
-        Dictionary chứa ``policy_loss`` và ``value_loss`` ở minibatch cuối cùng.
+    Tách riêng cắt chuẩn gradient cho actor và critic, đồng thời chuẩn hóa loss critic
+    theo phương sai return để tránh gradient critic lớn làm nghẹt cập nhật policy.
     """
     policy = model.policy
     obs = torch.as_tensor(batch["obs"], dtype=torch.float32)
@@ -194,27 +192,95 @@ def update_policy(
     old_logp = torch.as_tensor(batch["logp"], dtype=torch.float32)
     adv = torch.as_tensor(batch["adv"], dtype=torch.float32)
     ret = torch.as_tensor(batch["ret"], dtype=torch.float32)
+    old_val = (
+        torch.as_tensor(batch["val"], dtype=torch.float32)
+        if "val" in batch
+        else None
+    )
     # Chuẩn hoá lợi thế trên cả lô để thang đo ổn định.
     adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+    ret_scale = max(float(ret.std().item()), 1.0)
+
+    if hasattr(policy, "actor_parameters") and hasattr(policy, "critic_parameters"):
+        actor_params = [p for p in policy.actor_parameters() if p.requires_grad]
+        critic_params = [p for p in policy.critic_parameters() if p.requires_grad]
+    else:
+        actor_params = [
+            p
+            for name, p in policy.named_parameters()
+            if p.requires_grad and ("policy" in name or "action" in name)
+        ]
+        critic_params = [
+            p
+            for name, p in policy.named_parameters()
+            if p.requires_grad and ("value" in name)
+        ]
+    seen_ids = {id(p) for p in (*actor_params, *critic_params)}
+    other_params = [
+        p for p in policy.parameters() if p.requires_grad and id(p) not in seen_ids
+    ]
 
     n = len(act)
-    stats: dict[str, float] = {}
+    stats: dict[str, float] = {
+        "policy_loss": 0.0,
+        "value_loss": 0.0,
+        "approx_kl": 0.0,
+        "entropy": 0.0,
+    }
+    stop_early = False
     for _ in range(update_passes):
+        if stop_early:
+            break
         for idx in torch.randperm(n).split(batch_size):
-            value, logp, entropy = policy.evaluate_actions(obs[idx], act[idx], action_masks=masks[idx])
-            # Tỉ số xác suất mới/cũ; cắt trong [1-clip, 1+clip] để cập nhật không quá mạnh.
-            ratio = torch.exp(logp - old_logp[idx])
+            value, logp, entropy = policy.evaluate_actions(
+                obs[idx], act[idx], action_masks=masks[idx]
+            )
+            log_ratio = logp - old_logp[idx]
+            ratio = torch.exp(log_ratio)
             surrogate = torch.min(
-                adv[idx] * ratio, adv[idx] * torch.clamp(ratio, 1 - clip_range, 1 + clip_range)
+                adv[idx] * ratio,
+                adv[idx] * torch.clamp(ratio, 1 - clip_range, 1 + clip_range),
             )
             policy_loss = -surrogate.mean()
-            value_loss = torch.nn.functional.mse_loss(value.flatten(), ret[idx])
-            loss = policy_loss + vf_coef * value_loss - ent_coef * entropy.mean()
+
+            v_flat = value.flatten()
+            if old_val is not None:
+                v_clipped = old_val[idx] + torch.clamp(
+                    v_flat - old_val[idx],
+                    -clip_range_vf * ret_scale,
+                    clip_range_vf * ret_scale,
+                )
+                vf_unclipped = (v_flat - ret[idx]) ** 2
+                vf_clipped_sq = (v_clipped - ret[idx]) ** 2
+                value_loss = (
+                    0.5 * torch.max(vf_unclipped, vf_clipped_sq).mean() / (ret_scale**2)
+                )
+            else:
+                value_loss = 0.5 * ((v_flat - ret[idx]) ** 2).mean() / (ret_scale**2)
+
+            ent_mean = entropy.mean()
+            loss = policy_loss + vf_coef * value_loss - ent_coef * ent_mean
             policy.optimizer.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(policy.parameters(), max_grad_norm)
+            if actor_params:
+                torch.nn.utils.clip_grad_norm_(actor_params, max_grad_norm)
+            if critic_params:
+                torch.nn.utils.clip_grad_norm_(critic_params, max_grad_norm)
+            if other_params:
+                torch.nn.utils.clip_grad_norm_(other_params, max_grad_norm)
             policy.optimizer.step()
-            stats = {"policy_loss": policy_loss.item(), "value_loss": value_loss.item()}
+
+            with torch.no_grad():
+                approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+            stats = {
+                "policy_loss": float(policy_loss.item()),
+                "value_loss": float(value_loss.item()),
+                "approx_kl": approx_kl,
+                "entropy": float(ent_mean.item()),
+            }
+            if target_kl is not None and approx_kl > 1.5 * target_kl:
+                stop_early = True
+                break
     return stats
 
 
@@ -228,9 +294,12 @@ def train(
     gamma: float = 0.995,
     gae_lambda: float = 0.95,
     clip_range: float = 0.2,
-    ent_coef: float = 0.01,
+    clip_range_vf: float = 0.2,
+    ent_coef: float = 0.02,
+    min_ent_coef: float = 0.008,
     vf_coef: float = 0.5,
     max_grad_norm: float = 0.5,
+    target_kl: float | None = 0.03,
     hidden: int = 128,
     seed: int = 0,
     checkpoint: Path | None = CHECKPOINT,
@@ -238,47 +307,37 @@ def train(
     log: Callable[[str], None] = print,
     **env_kwargs: Any,
 ) -> MaskablePPO:
-    """Huấn luyện PPO theo phân cấp epoch > episode > step và lưu checkpoint.
-
-    ``gamma`` cao vì phần thưởng (POI) có thể đến sau hàng trăm step.
-
-    Args:
-        graph: Dữ liệu đồ thị rút gọn dùng chung.
-        epochs: Số epoch huấn luyện.
-        episodes_per_epoch: Số episode trọn vẹn thu thập trước mỗi lần học.
-        update_passes: Số lượt duyệt qua lô dữ liệu trong mỗi lần cập nhật PPO.
-        batch_size: Kích thước minibatch trong pha cập nhật gradient.
-        learning_rate: Tốc độ học cho bộ tối ưu Adam của mạng actor-critic.
-        gamma: Hệ số chiết khấu phần thưởng tương lai.
-        gae_lambda: Tham số GAE lambda.
-        clip_range: Ngưỡng cắt tỉ số xác suất PPO.
-        ent_coef: Hệ số thưởng entropy.
-        vf_coef: Trọng số mất mát value network.
-        max_grad_norm: Ngưỡng cắt chuẩn gradient.
-        hidden: Số nơ-ron mỗi tầng ẩn của MLP (hai tầng ẩn cho pi và vf).
-        seed: Seed ngẫu nhiên cho huấn luyện và sinh kịch bản.
-        checkpoint: Đường dẫn lưu mô hình ``.zip`` (``None`` để không lưu).
-        verbose: Nếu ``True``, hiển thị chi tiết từng step của mỗi episode.
-        log: Hàm ghi log nhận một chuỗi (mặc định ``print``).
-        **env_kwargs: Tham số truyền thẳng vào ``BusRouteEnv``.
-
-    Returns:
-        Thực thể ``MaskablePPO`` đã huấn luyện xong.
-    """
-    env = BusRouteEnv(graph, **env_kwargs)
-    # MaskablePPO chỉ dùng làm "vỏ" tạo mạng + optimizer + save/load; không gọi .learn().
+    """Huấn luyện PPO theo phân cấp epoch > episode > step với kiến trúc bất biến hoán vị."""
+    for slot in SLOTS:
+        graph.poi_distance_table(slot)
+    train_env_kwargs = dict(env_kwargs)
+    train_env_kwargs.setdefault("revisit_penalty", 0.05)
+    train_env_kwargs.setdefault("u_turn_penalty", 0.15)
+    env = BusRouteEnv(graph, **train_env_kwargs)
+    # MaskablePPO dùng kiến trúc StreetEdgePolicy bất biến thứ tự cạnh.
     model = MaskablePPO(
-        "MlpPolicy",
-        DummyVecEnv([lambda: BusRouteEnv(graph, **env_kwargs)]),
+        StreetEdgePolicy,
+        DummyVecEnv([lambda: BusRouteEnv(graph, **train_env_kwargs)]),
         learning_rate=learning_rate,
-        policy_kwargs={"net_arch": {"pi": [hidden, hidden], "vf": [hidden, hidden]}},
+        policy_kwargs={
+            "hidden_dim": hidden,
+            "edge_features": env.edge_features,
+            "global_features": GLOBAL_FEATURES,
+        },
         seed=seed,
         device="cpu",
     )
     rng = np.random.default_rng(seed)
     total_steps = 0
+    ent_floor = min(float(min_ent_coef), float(ent_coef))
     for epoch in range(1, epochs + 1):
         log(f"=== EPOCH {epoch}/{epochs} ===")
+        progress = (epoch - 1) / max(epochs, 1)
+        lr_now = learning_rate * (1.0 - 0.9 * progress)
+        ent_now = ent_coef + (ent_floor - ent_coef) * progress
+        for group in model.policy.optimizer.param_groups:
+            group["lr"] = lr_now
+
         # ---- Pha 1: thu thập các episode trọn vẹn (mạng đứng yên) ----
         episodes = []
         for k in range(1, episodes_per_epoch + 1):
@@ -300,10 +359,12 @@ def train(
             )
         # ---- Pha 2: GAE cho từng episode rồi gộp thành một lô ----
         parts: dict[str, list[np.ndarray]] = {
-            k: [] for k in ("obs", "act", "mask", "logp", "adv", "ret")
+            k: [] for k in ("obs", "act", "mask", "logp", "adv", "ret", "val")
         }
         for ep in episodes:
-            adv, ret = compute_gae(ep["reward"], ep["value"], ep["last_value"], gamma, gae_lambda)
+            adv, ret = compute_gae(
+                ep["reward"], ep["value"], ep["last_value"], gamma, gae_lambda
+            )
             for k, v in (
                 ("obs", ep["obs"]),
                 ("act", ep["act"]),
@@ -311,19 +372,30 @@ def train(
                 ("logp", ep["logp"]),
                 ("adv", adv),
                 ("ret", ret),
+                ("val", ep["value"]),
             ):
                 parts[k].append(np.asarray(v))
         batch = {k: np.concatenate(v) for k, v in parts.items()}
         total_steps += len(batch["act"])
         # ---- Pha 3: học một lượt trên cả lô ----
         stats = update_policy(
-            model, batch, update_passes, batch_size, clip_range, ent_coef, vf_coef, max_grad_norm
+            model,
+            batch,
+            update_passes,
+            batch_size,
+            clip_range,
+            ent_now,
+            vf_coef,
+            max_grad_norm,
+            clip_range_vf=clip_range_vf,
+            target_kl=target_kl,
         )
         log(
             f"  -> learn: {len(episodes)} episodes, {len(batch['act'])} steps (total {total_steps}) | "
             f"mean poi_score={np.mean([e['info']['score'] for e in episodes]):.2f} "
             f"success={np.mean([e['info']['success'] for e in episodes]):.2f} "
-            f"policy_loss={stats['policy_loss']:.3f} value_loss={stats['value_loss']:.3f}"
+            f"pi_loss={stats['policy_loss']:.3f} value_loss={stats['value_loss']:.3f} "
+            f"kl={stats['approx_kl']:.4f} ent={stats['entropy']:.3f}"
         )
     if checkpoint is not None:
         Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
@@ -363,7 +435,8 @@ def _pick_shortest(
     Returns:
         Chỉ số hành động có tỉ lệ tiến tới đích B lớn nhất.
     """
-    progress = obs[: len(mask) * EDGE_FEATURES].reshape(len(mask), EDGE_FEATURES)[:, 3]
+    ef = (len(obs) - GLOBAL_FEATURES) // len(mask)
+    progress = obs[: len(mask) * ef].reshape(len(mask), ef)[:, 3]
     return int(np.argmax(np.where(mask, progress, -np.inf)))
 
 
@@ -381,7 +454,8 @@ def _pick_greedy(
     Returns:
         Chỉ số hành động đạt điểm heuristic cao nhất trong các cạnh hợp lệ.
     """
-    f = obs[: len(mask) * EDGE_FEATURES].reshape(len(mask), EDGE_FEATURES)
+    ef = (len(obs) - GLOBAL_FEATURES) // len(mask)
+    f = obs[: len(mask) * ef].reshape(len(mask), ef)
     value = f[:, 5] * 10 + f[:, 4] + 0.01 * f[:, 3] - 0.1 * f[:, 6] - 0.2 * f[:, 7]
     return int(np.argmax(np.where(mask, value, -np.inf)))
 
@@ -418,31 +492,77 @@ def evaluate(
     model: MaskablePPO | None = None,
     episodes: int = 30,
     seed: int = 1000,
+    *,
+    num_rollouts: int = 1,
+    anti_loop: bool = True,
+    temperature: float = 1.35,
     **env_kwargs: Any,
 ) -> dict[str, Any]:
-    """Chạy ``episodes`` kịch bản cố định để so sánh các chính sách trên cùng tập POI A -> B.
-
-    Args:
-        graph: Dữ liệu đồ thị rút gọn dùng chung.
-        policy: Tên chính sách (``"random"``, ``"shortest"``, ``"greedy"``, hoặc ``"ppo"``).
-        model: Mô hình ``MaskablePPO`` (bắt buộc khi ``policy == "ppo"``).
-        episodes: Số episode đánh giá cố định theo ``seed + ep``.
-        seed: Seed gốc để sinh cùng bộ kịch bản A/B/giờ/ngân sách cho mọi chính sách.
-        **env_kwargs: Tham số truyền thẳng vào ``BusRouteEnv``.
-
-    Returns:
-        Dictionary gồm ``policy``, ``mean_score``, ``mean_pois``, ``mean_narrow_m``
-        và ``success_rate``.
-    """
-    pick, env = POLICIES[policy], BusRouteEnv(graph, **env_kwargs)
+    """Chạy ``episodes`` kịch bản cố định để so sánh các chính sách trên cùng tập POI A -> B."""
+    if isinstance(num_rollouts, bool) or not isinstance(num_rollouts, int) or num_rollouts < 1:
+        raise ValueError("num_rollouts must be a positive integer")
+    if temperature <= 0.0:
+        raise ValueError("temperature must be positive")
+    resolved_env_kwargs = dict(env_kwargs)
+    if policy == "ppo" and model is not None and "edge_features" not in resolved_env_kwargs:
+        resolved_env_kwargs["edge_features"] = infer_edge_features(model, graph.max_degree)
+    pick, env = POLICIES[policy], BusRouteEnv(graph, **resolved_env_kwargs)
     rng = np.random.default_rng(seed)
     scores, wins, pois, narrows = [], [], [], []
     for ep in range(episodes):
-        obs, _ = env.reset(seed=seed + ep)
-        done, info = False, {}
-        while not done:
-            obs, _, term, trunc, info = env.step(pick(obs, env.action_masks(), rng, model))
-            done = term or trunc
+        if policy == "ppo":
+            assert model is not None
+            best_info: dict[str, Any] | None = None
+            best_ret = -float("inf")
+            for k in range(num_rollouts):
+                obs, _ = env.reset(seed=seed + ep)
+                done, info, ep_ret = False, {}, 0.0
+                deterministic = k == 0
+                r_rng = None if deterministic else np.random.default_rng(seed + ep * 1009 + k)
+                temp = (
+                    1.0
+                    if (deterministic or num_rollouts <= 2)
+                    else 1.0 + (temperature - 1.0) * (k - 1) / (num_rollouts - 2)
+                )
+                prev_node: int | None = None
+                since_poi_edges: set[int] = set()
+                block_u_turn = not deterministic
+                while not done:
+                    mask = env.action_masks()
+                    if anti_loop:
+                        mask = StreetPPOSolver._refine_anti_loop_mask(
+                            env,
+                            mask,
+                            prev_node,
+                            since_poi_edges,
+                            block_u_turn=block_u_turn,
+                        )
+                    if deterministic:
+                        act = _pick_ppo(obs, mask, rng, model)
+                    else:
+                        assert r_rng is not None
+                        act = sample_masked_action(model, obs, mask, r_rng, temperature=temp)
+                    old_cur = env.cur
+                    obs, r, term, trunc, info = env.step(act)
+                    ep_ret += r
+                    if anti_loop:
+                        if info["gained_score"] > 0.0:
+                            since_poi_edges.clear()
+                            prev_node = None
+                        else:
+                            since_poi_edges.add(int(info["edge_idx"]))
+                            prev_node = old_cur
+                    done = term or trunc
+                if best_info is None or (info["success"], ep_ret) > (best_info["success"], best_ret):
+                    best_info, best_ret = info, ep_ret
+            assert best_info is not None
+            info = best_info
+        else:
+            obs, _ = env.reset(seed=seed + ep)
+            done, info = False, {}
+            while not done:
+                obs, _, term, trunc, info = env.step(pick(obs, env.action_masks(), rng, model))
+                done = term or trunc
         scores.append(info["score"])
         wins.append(info["success"])
         pois.append(info["pois"])
@@ -467,10 +587,115 @@ class StreetPPOSolver(StreetBaseSolver):
         *,
         model: MaskablePPO | None = None,
         max_steps: int = 1000,
+        num_rollouts: int = 1,
+        prune_cycles: bool = True,
+        anti_loop: bool = True,
+        temperature: float = 1.35,
     ) -> None:
         super().__init__(max_steps=max_steps)
+        if isinstance(num_rollouts, bool) or not isinstance(num_rollouts, int) or num_rollouts < 1:
+            raise ValueError("num_rollouts must be a positive integer")
+        if temperature <= 0.0:
+            raise ValueError("temperature must be positive")
         self.checkpoint = Path(checkpoint)
         self.model = model
+        self.num_rollouts = num_rollouts
+        self.prune_cycles = prune_cycles
+        self.anti_loop = anti_loop
+        self.temperature = float(temperature)
+
+    @staticmethod
+    def _refine_anti_loop_mask(
+        env: BusRouteEnv,
+        mask: np.ndarray,
+        prev_node: int | None,
+        since_poi_edges: set[int],
+        *,
+        block_u_turn: bool = False,
+    ) -> np.ndarray:
+        """Lọc cạnh lặp kể từ POI gần nhất (và quay đầu tức thời nếu bật) khi còn đường khác."""
+        valid = np.flatnonzero(mask)
+        if len(valid) <= 1:
+            return mask
+        edges, _, to = env._cand
+        if block_u_turn and prev_node is not None:
+            no_u_turn = mask.copy()
+            for a in valid:
+                if int(edges[a]) in since_poi_edges or int(to[a]) == prev_node:
+                    no_u_turn[a] = False
+            if no_u_turn.any():
+                return no_u_turn
+        no_repeat = mask.copy()
+        for a in valid:
+            if int(edges[a]) in since_poi_edges:
+                no_repeat[a] = False
+        return no_repeat if no_repeat.any() else mask
+
+    def _rollout_once(
+        self,
+        env: BusRouteEnv,
+        model: MaskablePPO,
+        request: RouteRequest,
+        start_node: int,
+        end_node: int,
+        *,
+        deterministic: bool,
+        rng: np.random.Generator | None,
+        temperature: float = 1.0,
+        block_u_turn: bool = False,
+    ) -> EdgeWalk | None:
+        obs, _ = env.reset(
+            seed=0,
+            options={
+                "start": request.start,
+                "end": request.end,
+                "start_minute": request.start_minute,
+                "budget_s": request.budget_s,
+            },
+        )
+        edges_taken: list[int] = []
+        prev_node: int | None = None
+        since_poi_edges: set[int] = set()
+        done = False
+        info: dict[str, Any] = {}
+        while not done:
+            request.check_cancelled()
+            mask = env.action_masks()
+            if self.anti_loop:
+                mask = self._refine_anti_loop_mask(
+                    env, mask, prev_node, since_poi_edges, block_u_turn=block_u_turn
+                )
+            if deterministic:
+                action_arr, _ = model.predict(obs, action_masks=mask, deterministic=True)
+                action = int(action_arr)
+            else:
+                assert rng is not None
+                action = sample_masked_action(
+                    model, obs, mask, rng, temperature=temperature
+                )
+            old_cur = env.cur
+            obs, _, terminated, truncated, info = env.step(action)
+            edge_idx = int(info["edge_idx"])
+            edges_taken.append(edge_idx)
+            if self.anti_loop:
+                if info["gained_score"] > 0.0:
+                    since_poi_edges.clear()
+                    prev_node = None
+                else:
+                    since_poi_edges.add(edge_idx)
+                    prev_node = old_cur
+            done = terminated or truncated
+
+        if not info.get("success"):
+            return None
+        return self._evaluate_walk(
+            env.g,
+            start_node,
+            end_node,
+            edges_taken,
+            request.start_minute,
+            request.budget_s,
+        )
 
     def solve(self, context: StreetContext, request: RouteRequest) -> EdgeWalk:
         graph = context.graph
@@ -488,48 +713,52 @@ class StreetPPOSolver(StreetBaseSolver):
             if not self.checkpoint.is_file():
                 raise FileNotFoundError(f"PPO checkpoint not found: {self.checkpoint}")
             model = MaskablePPO.load(self.checkpoint, device="cpu")
-        expected_shape = (graph.max_degree * EDGE_FEATURES + GLOBAL_FEATURES,)
-        if tuple(model.observation_space.shape or ()) != expected_shape:
-            raise ValueError(
-                f"Checkpoint '{self.checkpoint}' has observation shape "
-                f"{model.observation_space.shape}, expected {expected_shape}"
+        ckpt_edge_features = infer_edge_features(model, graph.max_degree)
+
+        env = BusRouteEnv(
+            graph, max_episode_steps=self.max_steps, edge_features=ckpt_edge_features
+        )
+        rank = lambda w: StreetACOSolver._walk_key(graph, w, request.start_minute)
+        best_walk: EdgeWalk | None = None
+        best_key: Any = None
+
+        for rollout_idx in range(self.num_rollouts):
+            deterministic = rollout_idx == 0
+            rng = None if deterministic else np.random.default_rng(request.seed + rollout_idx)
+            temp = (
+                1.0
+                if (deterministic or self.num_rollouts <= 2)
+                else 1.0 + (self.temperature - 1.0) * (rollout_idx - 1) / (self.num_rollouts - 2)
             )
+            walk = self._rollout_once(
+                env,
+                model,
+                request,
+                start_node,
+                end_node,
+                deterministic=deterministic,
+                rng=rng,
+                temperature=temp,
+                block_u_turn=not deterministic,
+            )
+            if walk is None:
+                continue
+            if self.prune_cycles:
+                walk, cand_key = self._prune_zero_poi_cycles(
+                    graph,
+                    walk,
+                    request.start_minute,
+                    request.budget_s,
+                    rank_fn=rank,
+                )
+            else:
+                cand_key = rank(walk)
+            if best_walk is None or cand_key > best_key:
+                best_walk, best_key = walk, cand_key
 
-        env = BusRouteEnv(graph)
-        obs, _ = env.reset(
-            seed=0,
-            options={
-                "start": request.start,
-                "end": request.end,
-                "start_minute": request.start_minute,
-                "budget_s": request.budget_s,
-            },
-        )
-
-        edges_taken: list[int] = []
-        done = False
-        info: dict[str, Any] = {}
-        while not done:
-            request.check_cancelled()
-            mask = env.action_masks()
-            action, _ = model.predict(obs, action_masks=mask, deterministic=True)
-            obs, _, terminated, truncated, info = env.step(int(action))
-            edges_taken.append(int(info["edge_idx"]))
-            done = terminated or truncated
-
-        if not info.get("success"):
+        if best_walk is None:
             raise ValueError("PPO route did not reach the destination within the time budget")
-        walk = self._evaluate_walk(
-            graph,
-            start_node,
-            end_node,
-            edges_taken,
-            request.start_minute,
-            request.budget_s,
-        )
-        if walk is None:
-            raise ValueError("PPO route did not reach the destination within the time budget")
-        return walk
+        return best_walk
 
 
 def infer_route(
@@ -543,6 +772,11 @@ def infer_route(
     *,
     budget_min: float = 240.0,
     start_minute: int = 480,
+    seed: int = 0,
+    num_rollouts: int = 1,
+    prune_cycles: bool = True,
+    anti_loop: bool = True,
+    temperature: float = 1.35,
     cancelled: Callable[[], bool] = lambda: False,
     reduced_dir: Path = REDUCED_DIR,
     use_reduced: bool = True,
@@ -550,15 +784,23 @@ def infer_route(
     model: MaskablePPO | None = None,
     orig_coords: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Suy luận một lộ trình hoàn chỉnh bằng checkpoint PPO và trả về ``RouteSnapshot`` cho Web."""
+    """Suy luận lộ trình bằng checkpoint PPO (hỗ trợ Best-of-N và tỉa chu trình) và trả về ``RouteSnapshot``."""
     request = RouteRequest(
         start=start,
         end=end,
         budget_min=budget_min,
         start_minute=start_minute,
+        seed=seed,
         cancelled=cancelled,
     )
-    solver = StreetPPOSolver(checkpoint, model=model)
+    solver = StreetPPOSolver(
+        checkpoint,
+        model=model,
+        num_rollouts=num_rollouts,
+        prune_cycles=prune_cycles,
+        anti_loop=anti_loop,
+        temperature=temperature,
+    )
     context = (
         StreetContext(graph=graph, orig_coords=orig_coords)
         if graph is not None

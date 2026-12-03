@@ -47,8 +47,30 @@ DEFAULT_WIDTH_M = 7.5
 MAX_WIDTH_NORM_M = 15.0
 
 # Số đặc trưng cho mỗi cạnh ứng viên và số đặc trưng toàn cục (kích thước quan sát).
-EDGE_FEATURES = 9
+LEGACY_EDGE_FEATURES = 13
+EDGE_FEATURES = 15
 GLOBAL_FEATURES = 8
+
+
+def infer_edge_features(model: Any, max_degree: int) -> int:
+    """Suy ra số đặc trưng mỗi cạnh (13 hoặc 15) từ không gian quan sát của model."""
+    obs_shape = tuple(model.observation_space.shape or ())
+    if len(obs_shape) != 1 or max_degree < 1:
+        raise ValueError(
+            f"Unsupported PPO observation shape {obs_shape} for max_degree={max_degree}"
+        )
+    rem = obs_shape[0] - GLOBAL_FEATURES
+    if rem <= 0 or rem % max_degree != 0:
+        raise ValueError(
+            f"Observation shape {obs_shape} does not align with max_degree={max_degree} "
+            f"and GLOBAL_FEATURES={GLOBAL_FEATURES}"
+        )
+    ef = rem // max_degree
+    if ef not in (LEGACY_EDGE_FEATURES, EDGE_FEATURES):
+        raise ValueError(
+            f"Unsupported per-edge feature count {ef} (expected {LEGACY_EDGE_FEATURES} or {EDGE_FEATURES})"
+        )
+    return ef
 
 
 class GraphData:
@@ -280,6 +302,26 @@ class GraphData:
         ]
         return np.asarray(rows, dtype=np.int64)
 
+    def active_poi_rows_and_scores(
+        self, collected_mask: int, end_node: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Trả về cặp ``(active_rows, scores)`` cho các nút POI trung gian chưa thu thập."""
+        rows: list[int] = []
+        scores: list[float] = []
+        for idx, mask in enumerate(self._unique_poi_masks):
+            node = int(self._unique_poi_nodes[idx])
+            remaining = mask & ~collected_mask
+            if remaining and node != end_node:
+                rows.append(idx)
+                scores.append(
+                    sum(
+                        float(self.poi_score[p_idx])
+                        for p_idx in self.pois_at.get(node, ())
+                        if remaining & (1 << p_idx)
+                    )
+                )
+        return np.asarray(rows, dtype=np.int64), np.asarray(scores, dtype=np.float64)
+
     def nearest_poi_at(
         self,
         slot: str,
@@ -307,12 +349,17 @@ class BusRouteEnv(gym.Env):
         self,
         graph: GraphData,
         *,
+        edge_features: int = EDGE_FEATURES,
         max_episode_steps: int = 1000,
-        budget_factor: tuple[float, float] = (1.3, 2.5),
-        min_extra_min: float = 15.0,
+        budget_factor: tuple[float, float] = (1.2, 6.0),
+        min_extra_min: float = 10.0,
+        max_extra_min: float = 60.0,
+        max_budget_min: float = 240.0,
+        include_hubs: bool = True,
         time_penalty: float = 0.01,
         progress_coef: float = 0.02,
         revisit_penalty: float = 0.02,
+        u_turn_penalty: float = 0.0,
         narrow_penalty: float = 1.0,
         unknown_width_penalty: float = 0.05,
         success_bonus: float = 1.0,
@@ -323,12 +370,17 @@ class BusRouteEnv(gym.Env):
 
         Args:
             graph: Dữ liệu đồ thị rút gọn bất biến dùng chung.
+            edge_features: Số đặc trưng mỗi cạnh (``15`` mặc định, hoặc ``13`` cho checkpoint cũ).
             max_episode_steps: Số step tối đa mỗi episode trước khi bị cắt (truncated).
             budget_factor: Khoảng nhân ``(min, max)`` so với thời gian đi thẳng A -> B.
             min_extra_min: Số phút cộng thêm tối thiểu vào ngân sách thời gian.
+            max_extra_min: Số phút cộng thêm tối đa vào ngân sách thời gian.
+            max_budget_min: Trần ngân sách thời gian tối đa khi lấy mẫu ngẫu nhiên (phút).
+            include_hubs: Nếu ``True``, lấy mẫu cả hub lẫn POI làm điểm đầu/cuối khi train.
             time_penalty: Điểm trừ cho mỗi phút di chuyển trên cạnh.
             progress_coef: Hệ số thưởng định hình khi tiến gần POI trung gian gần nhất.
             revisit_penalty: Điểm trừ khi quay lại nút đã đi qua trong cùng episode.
+            u_turn_penalty: Điểm trừ khi quay ngược lại nút liền trước mà không mới gom POI.
             narrow_penalty: Điểm trừ cơ sở cho mỗi km đi qua đường hẹp (< 5.5 m).
             unknown_width_penalty: Điểm trừ nhẹ cho mỗi km đi qua đường chưa rõ bề rộng.
             success_bonus: Điểm thưởng khi đến đích B trong ngân sách thời gian.
@@ -336,19 +388,29 @@ class BusRouteEnv(gym.Env):
             safety_margin: Hệ số dự phòng thời gian về B trong action mask.
         """
         super().__init__()
+        if edge_features not in (LEGACY_EDGE_FEATURES, EDGE_FEATURES):
+            raise ValueError(
+                f"edge_features must be {LEGACY_EDGE_FEATURES} or {EDGE_FEATURES}, got {edge_features}"
+            )
         self.g = graph
+        self.edge_features = int(edge_features)
         self.K = graph.max_degree
         self.max_steps = max_episode_steps
-        self.budget_factor, self.min_extra_s = budget_factor, min_extra_min * 60
+        self.budget_factor = budget_factor
+        self.min_extra_s = min_extra_min * 60.0
+        self.max_extra_s = max(max_extra_min, min_extra_min) * 60.0
+        self.max_budget_s = max_budget_min * 60.0
+        self.include_hubs = include_hubs
         self.time_penalty, self.progress_coef = time_penalty, progress_coef
         self.revisit_penalty = revisit_penalty
+        self.u_turn_penalty = u_turn_penalty
         self.narrow_penalty = narrow_penalty
         self.unknown_width_penalty = unknown_width_penalty
         self.success_bonus = success_bonus
         self.fail_penalty, self.margin = fail_penalty, safety_margin
 
-        # Quan sát phẳng: K cạnh × EDGE_FEATURES + GLOBAL_FEATURES; hành động: chọn 1 trong K cạnh.
-        size = self.K * EDGE_FEATURES + GLOBAL_FEATURES
+        # Quan sát phẳng: K cạnh × edge_features + GLOBAL_FEATURES; hành động: chọn 1 trong K cạnh.
+        size = self.K * self.edge_features + GLOBAL_FEATURES
         self.observation_space = spaces.Box(-np.inf, np.inf, shape=(size,), dtype=np.float32)
         self.action_space = spaces.Discrete(self.K)
 
@@ -396,36 +458,57 @@ class BusRouteEnv(gym.Env):
         if opt.get("start") is not None and opt.get("end") is not None:
             a, self.start_name = self._resolve_endpoint(opt["start"])
             b, self.end_name = self._resolve_endpoint(opt["end"])
-        elif len(set(g.poi_node.tolist())) >= 2:
-            si, ei = (int(x) for x in rng.choice(len(g.poi_node), size=2, replace=False))
-            while g.poi_node[si] == g.poi_node[ei]:  # hai POI có thể snap vào cùng một nút
-                si, ei = (int(x) for x in rng.choice(len(g.poi_node), size=2, replace=False))
-            a, b = int(g.poi_node[si]), int(g.poi_node[ei])
-            self.start_name, self.end_name = g.poi_names[si], g.poi_names[ei]
         else:
-            # Dự phòng cho đồ thị kiểm thử nhỏ có ít hơn 2 POI phân biệt.
-            pts = list(g.point_by_id.values())
-            pairs = [
-                (an, aname, bn, bname)
-                for an, aname in pts
-                for bn, bname in pts
-                if an != bn and math.isfinite(float(g.to_target("morning", bn)[an]))
-            ]
-            if not pairs:
-                raise ValueError("Không tìm thấy cặp điểm đầu/cuối liên thông trên đồ thị")
-            a, self.start_name, b, self.end_name = pairs[int(rng.integers(len(pairs)))]
+            candidates = (
+                list(g.point_by_id.values())
+                if self.include_hubs and len(g.point_by_id) >= 2
+                else [(int(g.poi_node[i]), g.poi_names[i]) for i in range(len(g.poi_node))]
+            )
+            distinct_nodes = {node for node, _ in candidates}
+            chosen: tuple[int, str, int, str] | None = None
+            if len(distinct_nodes) >= 2:
+                for _ in range(32):
+                    si, ei = (int(x) for x in rng.choice(len(candidates), size=2, replace=False))
+                    an, aname = candidates[si]
+                    bn, bname = candidates[ei]
+                    if an != bn and math.isfinite(float(g.to_target("morning", bn)[an])):
+                        chosen = (an, aname, bn, bname)
+                        break
+            if chosen is None:
+                pts = list(g.point_by_id.values())
+                pairs = [
+                    (an, aname, bn, bname)
+                    for an, aname in pts
+                    for bn, bname in pts
+                    if an != bn and math.isfinite(float(g.to_target("morning", bn)[an]))
+                ]
+                if not pairs:
+                    raise ValueError("Không tìm thấy cặp điểm đầu/cuối liên thông trên đồ thị")
+                chosen = pairs[int(rng.integers(len(pairs)))]
+            a, self.start_name, b, self.end_name = chosen
 
         self.start_minute = int(opt.get("start_minute", rng.integers(6 * 60, 20 * 60)))
         self.slot0 = slot_of(self.start_minute)
         direct = float(g.to_target(self.slot0, b)[a])
-        factor = rng.uniform(*self.budget_factor)
-        self.budget = float(opt.get("budget_s", direct * factor + self.min_extra_s))
+        if "budget_s" in opt and opt["budget_s"] is not None:
+            self.budget = float(opt["budget_s"])
+        else:
+            factor = float(rng.uniform(*self.budget_factor))
+            extra_s = float(rng.uniform(self.min_extra_s, self.max_extra_s))
+            sampled = direct * factor + extra_s
+            min_budget = max(direct * 1.15, 15.0 * 60.0)
+            hi_budget = max(self.max_budget_s, min_budget)
+            self.budget = float(np.clip(sampled, min_budget, hi_budget))
 
         self.cur, self.target, self.origin = a, b, a
         self.elapsed, self.steps, self.score = 0.0, 0, 0.0
         self.narrow_m, self.unknown_width_m = 0.0, 0.0
         self.visited = {a}
+        self._prev_node: int | None = None
+        self._just_collected_poi: bool = False
+        self._edge_visits: dict[int, int] = {}
         self.collected = np.zeros(len(g.poi_node), dtype=bool)
+        self._collected_mask = 0
         # Đánh dấu POI tại điểm xuất phát đã đi qua (không cộng reward bước đầu).
         self._collect_here(a)
         self._refresh_poi_field()
@@ -458,14 +541,16 @@ class BusRouteEnv(gym.Env):
         for i in self.g.pois_at.get(node, ()):
             if not self.collected[i]:
                 self.collected[i] = True
+                self._collected_mask |= 1 << i
                 gained += float(self.g.poi_score[i])
         self.score += gained
         return gained
 
     def _refresh_poi_field(self) -> None:
-        """Tính lại thời gian tới POI trung gian chưa lấy gần nhất (bỏ qua đích B)."""
-        left = self.g.poi_node[(~self.collected) & (self.g.poi_node != self.target)]
-        self.poi_field = self.g.to_nearest(self.slot0, left)
+        """Cập nhật chỉ số POI trung gian chưa lấy trên bảng ``poi_distance_table``."""
+        self._active_rows, self._active_scores = self.g.active_poi_rows_and_scores(
+            self._collected_mask, self.target
+        )
 
     # ------------------------------------------------------------- observation
     def _candidates(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -498,28 +583,63 @@ class BusRouteEnv(gym.Env):
         edges, t, to, back, valid = self._candidates()
         slot = self._slot()
         here_back = float(g.to_target(slot, self.target)[self.cur])
-        here_poi = float(self.poi_field[self.cur])
         n = len(edges)
+        remain = max(self.budget - self.elapsed, 0.0)
 
-        feat = np.zeros((K, EDGE_FEATURES), dtype=np.float32)
+        poi_table = g.poi_distance_table(self.slot0)
+        if len(self._active_rows) > 0 and n > 0:
+            here_dists = poi_table[self.cur, self._active_rows]
+            to_dists = poi_table[to][:, self._active_rows]
+            here_poi = float(here_dists.min())
+            nearest_to_idx = np.argmin(to_dists, axis=1)
+            poi_to = to_dists[np.arange(n), nearest_to_idx]
+            nearest_poi_score_to = np.where(
+                np.isfinite(poi_to), self._active_scores[nearest_to_idx], 0.0
+            )
+            score_scale = np.maximum(self._active_scores / 5.0, 0.25)
+            here_cluster_pot = float((here_dists / score_scale).min())
+            cluster_pot_to = (to_dists / score_scale[None, :]).min(axis=1)
+        elif len(self._active_rows) > 0:
+            here_dists = poi_table[self.cur, self._active_rows]
+            here_poi = float(here_dists.min())
+            poi_to = np.empty(0, dtype=np.float64)
+            nearest_poi_score_to = np.empty(0, dtype=np.float64)
+            score_scale = np.maximum(self._active_scores / 5.0, 0.25)
+            here_cluster_pot = float((here_dists / score_scale).min())
+            cluster_pot_to = np.empty(0, dtype=np.float64)
+        else:
+            here_poi = float("inf")
+            poi_to = np.full(n, np.inf, dtype=np.float64)
+            nearest_poi_score_to = np.zeros(n, dtype=np.float64)
+            here_cluster_pot = float("inf")
+            cluster_pot_to = np.full(n, np.inf, dtype=np.float64)
+
+        denom_t = np.maximum(t, 1e-6)
+        both_poi = np.isfinite(here_poi) & np.isfinite(poi_to)
+        safe_here_poi = here_poi if math.isfinite(here_poi) else 0.0
+        safe_poi_to = np.where(both_poi, poi_to, 0.0)
+        gain = np.where(both_poi, (safe_here_poi - safe_poi_to) / denom_t, 0.0)
+
+        both_cluster = np.isfinite(here_cluster_pot) & np.isfinite(cluster_pot_to)
+        safe_here_cluster = here_cluster_pot if math.isfinite(here_cluster_pot) else 0.0
+        safe_cluster_to = np.where(both_cluster, cluster_pot_to, 0.0)
+        cluster_gain = np.where(
+            both_cluster, (safe_here_cluster - safe_cluster_to) / denom_t, 0.0
+        )
+
+        feat = np.zeros((K, self.edge_features), dtype=np.float32)
         feat[:n, 0] = valid
         feat[:n, 1] = np.minimum(g.length[edges] / 1000.0, 5.0)  # km
         feat[:n, 2] = np.minimum(t / 600.0, 5.0)  # đơn vị 10 phút
         # "Tỉ lệ tiến bộ": 1 = đi đúng đường ngắn nhất tới B; <0 = đi xa B.
-        feat[:n, 3] = np.clip((here_back - back) / np.maximum(t, 1e-6), -1, 1)
-        poi_to = self.poi_field[to]
-        gain = np.where(
-            np.isfinite(here_poi) & np.isfinite(poi_to),
-            (here_poi - poi_to) / np.maximum(t, 1e-6),
-            0.0,
-        )
+        feat[:n, 3] = np.clip((here_back - back) / denom_t, -1, 1)
         feat[:n, 4] = np.clip(gain, -1, 1)  # tiến gần POI trung gian chưa lấy gần nhất
         for j in range(n):  # điểm POI chưa lấy ngay tại nút tới
             feat[j, 5] = sum(
                 g.poi_score[i] for i in g.pois_at.get(int(to[j]), ()) if not self.collected[i]
             ) / 5.0
         feat[:n, 6] = [int(v) in self.visited for v in to]
-        # Đặc trưng bề rộng mặt đường cho xe 45 chỗ: cờ đường hẹp và bề rộng chuẩn hóa.
+        # Đặc trưng bề rộng mặt đường cho xe 45 chỗ: cờ đường hẹp, bề rộng chuẩn hóa và chưa rõ bề rộng.
         feat[:n, 7] = g.narrow[edges].astype(np.float32)
         w = g.width[edges]
         feat[:n, 8] = np.where(
@@ -527,9 +647,24 @@ class BusRouteEnv(gym.Env):
             np.clip(w / MAX_WIDTH_NORM_M, 0.0, 1.0),
             DEFAULT_WIDTH_M / MAX_WIDTH_NORM_M,
         ).astype(np.float32)
+        feat[:n, 9] = (~np.isfinite(w)).astype(np.float32)
+        feat[:n, 10] = np.clip(
+            (remain - t - back * self.margin) / max(self.budget, 1e-6), -1.0, 1.0
+        )
+        feat[:n, 11] = np.clip(nearest_poi_score_to / 5.0, 0.0, 2.0)
+        feat[:n, 12] = np.clip(cluster_gain, -1.0, 1.0)
+        if self.edge_features >= 15 and n > 0:
+            prev_node = self._prev_node
+            feat[:n, 13] = [
+                1.0 if (prev_node is not None and int(to[j]) == prev_node) else 0.0
+                for j in range(n)
+            ]
+            feat[:n, 14] = [
+                min(self._edge_visits.get(int(edges[j]), 0) / 3.0, 1.0)
+                for j in range(n)
+            ]
 
         tod = 2 * math.pi * ((self.start_minute + self.elapsed / 60) % 1440) / 1440
-        remain = max(self.budget - self.elapsed, 0.0)
         glob = np.array(
             [
                 remain / self.budget,
@@ -537,7 +672,7 @@ class BusRouteEnv(gym.Env):
                 np.clip(here_back / self.budget, 0, 1),
                 math.sin(tod),
                 math.cos(tod),
-                np.clip(here_poi / self.budget, 0, 1) if np.isfinite(here_poi) else 1.0,
+                np.clip(here_poi / self.budget, 0, 1) if math.isfinite(here_poi) else 1.0,
                 self.collected.mean(),
                 self.steps / self.max_steps,
             ],
@@ -600,11 +735,12 @@ class BusRouteEnv(gym.Env):
         edge_idx = int(edges[action])
         dt, nxt = float(t[action]), int(to[action])
 
-        # Thưởng định hình (potential-based) dùng CÙNG một poi_field cho cả hai đầu cạnh.
-        old = self.poi_field
+        # Thưởng định hình (potential-based) dùng CÙNG một bảng POI trước khi thu thêm tại nxt.
+        old_here = float(self.g.nearest_poi_at(self.slot0, prev, self._active_rows))
+        old_nxt = float(self.g.nearest_poi_at(self.slot0, nxt, self._active_rows))
         shaping = 0.0
-        if np.isfinite(old[prev]) and np.isfinite(old[nxt]):
-            shaping = self.progress_coef * (old[prev] - old[nxt]) / 60.0
+        if math.isfinite(old_here) and math.isfinite(old_nxt):
+            shaping = self.progress_coef * (old_here - old_nxt) / 60.0
 
         width_reward = self._width_reward(edge_idx)
         edge_len = float(self.g.length[edge_idx])
@@ -618,6 +754,13 @@ class BusRouteEnv(gym.Env):
         reward = -self.time_penalty * dt / 60.0 + shaping + width_reward
         if nxt in self.visited:
             reward -= self.revisit_penalty
+        if (
+            (not self._just_collected_poi)
+            and self._prev_node is not None
+            and nxt == self._prev_node
+        ):
+            reward -= self.u_turn_penalty
+        self._edge_visits[edge_idx] = self._edge_visits.get(edge_idx, 0) + 1
         self.visited.add(nxt)
         self.elapsed += dt
         self.steps += 1
@@ -629,6 +772,8 @@ class BusRouteEnv(gym.Env):
             if not self.collected[i]
         ]
         gained = self._collect_here(nxt)
+        self._prev_node = prev
+        self._just_collected_poi = gained > 0.0
         reward += gained
         if gained > 0:
             self._refresh_poi_field()

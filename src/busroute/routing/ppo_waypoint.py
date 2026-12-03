@@ -24,6 +24,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv
 from busroute.graph.ab_estimator import SLOTS
 from busroute.routing.base import RoadDatasetSpec, RouteRequest
 from busroute.routing.ppo_env import REDUCED_DIR
+from busroute.routing.ppo_policies import WaypointAttentionPolicy, sample_masked_action
 from busroute.routing.ppo_train import compute_gae, run_episode, update_policy
 from busroute.routing.road_graph import (
     RoadGraph,
@@ -32,14 +33,28 @@ from busroute.routing.road_graph import (
     _parallel_edges,
     _road_leg,
 )
-from busroute.routing.road_metaheuristics import PoiBaseSolver, PoiContext
+from busroute.routing.road_metaheuristics import PoiACOSolver, PoiBaseSolver, PoiContext
 from busroute.utils.timeslots import slot_of
 
 CHECKPOINT_WAYPOINT = (
     Path(__file__).resolve().parents[3] / "checkpoints" / "ppo_waypoint_reduced.zip"
 )
-WAYPOINT_CAND_FEATURES = 8
+WAYPOINT_CAND_FEATURES = 11
 WAYPOINT_GLOBAL_FEATURES = 8
+
+
+def infer_waypoint_pairwise(model: Any, n_poi: int) -> bool:
+    """Suy ra model waypoint có dùng ma trận thời gian từng cặp POI (``use_pairwise_bias``) hay không."""
+    base_dim = n_poi * WAYPOINT_CAND_FEATURES + WAYPOINT_GLOBAL_FEATURES
+    pair_dim = base_dim + n_poi * n_poi
+    obs_shape = tuple(model.observation_space.shape or ())
+    if obs_shape == (base_dim,):
+        return False
+    if n_poi > 0 and obs_shape == (pair_dim,):
+        return True
+    raise ValueError(
+        f"Checkpoint has observation shape {obs_shape}, expected {(base_dim,)} or {(pair_dim,)}"
+    )
 
 
 class WaypointTable:
@@ -63,9 +78,7 @@ class WaypointTable:
         self.poi_ids = poi_ids
         self.poi_bits = poi_bits
         self.poi_scores = poi_scores
-        self.all_poi_scores = np.array(
-            [float(s) for s in poi_scores], dtype=np.float64
-        )
+        self.all_poi_scores = np.array([float(s) for s in poi_scores], dtype=np.float64)
         self.snapped_nodes = snapped_nodes
         self.node_poi_masks = node_poi_masks
         self.dur = dur
@@ -79,12 +92,12 @@ class WaypointTable:
 
     def mask_score(self, mask: int) -> float:
         """Tính tổng điểm của các bit POI đang bật trong ``mask``."""
-        return sum(
-            score for bit, score in self.bit_score.items() if mask & (1 << bit)
-        )
+        return sum(score for bit, score in self.bit_score.items() if mask & (1 << bit))
 
     @classmethod
-    def from_road_graph(cls, road_graph: RoadGraph, *, workers: int = 1) -> WaypointTable:
+    def from_road_graph(
+        cls, road_graph: RoadGraph, *, workers: int = 1
+    ) -> WaypointTable:
         """Tiền tính thời gian, độ dài, đường hẹp và bitmask POI cho toàn bộ 5 khung giờ."""
         point_ids = sorted(road_graph.snapped.keys())
         point_idx = {pid: idx for idx, pid in enumerate(point_ids)}
@@ -124,7 +137,9 @@ class WaypointTable:
             )
             node_trees = {}
             if workers > 1 and len(unique_nodes) > 1:
-                with ThreadPoolExecutor(max_workers=min(workers, len(unique_nodes))) as pool:
+                with ThreadPoolExecutor(
+                    max_workers=min(workers, len(unique_nodes))
+                ) as pool:
                     tree_results = list(
                         pool.map(
                             lambda src_node: dijkstra(
@@ -140,7 +155,10 @@ class WaypointTable:
             else:
                 for src_node in unique_nodes:
                     node_trees[src_node] = dijkstra(
-                        matrix, directed=True, indices=src_node, return_predecessors=True
+                        matrix,
+                        directed=True,
+                        indices=src_node,
+                        return_predecessors=True,
                     )
 
             d_mat = np.full((n_pts, n_pts), np.inf, dtype=np.float64)
@@ -200,6 +218,7 @@ class WaypointBusEnv(gym.Env):
         self,
         table: WaypointTable,
         *,
+        include_pairwise: bool = True,
         time_penalty: float = 0.005,
         narrow_penalty: float = 0.5,
         success_bonus: float = 1.0,
@@ -208,6 +227,10 @@ class WaypointBusEnv(gym.Env):
         super().__init__()
         self.table = table
         self.n_poi = len(table.poi_ids)
+        self.include_pairwise = bool(include_pairwise)
+        self._poi_indices = np.array(
+            [table.point_index[pid] for pid in table.poi_ids], dtype=np.int64
+        )
         self.finish_action = self.n_poi
         self.max_steps = self.n_poi + 1
         self.time_penalty = time_penalty
@@ -215,7 +238,11 @@ class WaypointBusEnv(gym.Env):
         self.success_bonus = success_bonus
         self.fail_penalty = fail_penalty
 
-        obs_dim = self.n_poi * WAYPOINT_CAND_FEATURES + WAYPOINT_GLOBAL_FEATURES
+        obs_dim = (
+            self.n_poi * WAYPOINT_CAND_FEATURES
+            + WAYPOINT_GLOBAL_FEATURES
+            + (self.n_poi * self.n_poi if self.include_pairwise else 0)
+        )
         self.observation_space = spaces.Box(
             -np.inf, np.inf, shape=(obs_dim,), dtype=np.float32
         )
@@ -234,7 +261,11 @@ class WaypointBusEnv(gym.Env):
         if opt.get("start") is not None and opt.get("end") is not None:
             start_id = str(opt["start"])
             end_id = str(opt["end"])
-            if start_id not in t.point_index or end_id not in t.point_index or start_id == end_id:
+            if (
+                start_id not in t.point_index
+                or end_id not in t.point_index
+                or start_id == end_id
+            ):
                 raise ValueError("Choose distinct available endpoints")
         else:
             pairs = [
@@ -294,7 +325,6 @@ class WaypointBusEnv(gym.Env):
         t = self.table
         slot = self._slot()
         dur_row = t.dur[slot][self.cur_idx]
-        dur_col_end = t.dur[slot][:, self.end_idx]
         nar_row = t.narrow[slot][self.cur_idx]
         dist_row = t.dist[slot][self.cur_idx]
         mask_row = t.masks[slot][self.cur_idx]
@@ -307,12 +337,25 @@ class WaypointBusEnv(gym.Env):
         valid_mask = np.zeros(self.n_poi + 1, dtype=bool)
         max_dt_scale = max(self.budget, 60.0)
 
+        uncollected_flags = [
+            not bool(self.collected_mask & (1 << t.poi_bits[j]))
+            and t.poi_ids[j] != self.end_id
+            and t.snapped_nodes[t.poi_ids[j]] != end_node
+            for j in range(self.n_poi)
+        ]
+
         for i, pid in enumerate(t.poi_ids):
             pidx = t.point_index[pid]
             bit = t.poi_bits[i]
             already = bool(self.collected_mask & (1 << bit))
             t_to = float(dur_row[pidx])
-            t_back = float(dur_col_end[pidx])
+            if math.isfinite(t_to):
+                arr_slot = slot_of(
+                    (self.start_minute + int((self.elapsed + t_to) // 60)) % 1440
+                )
+                t_back = float(t.dur[arr_slot][pidx, self.end_idx])
+            else:
+                t_back = float("inf")
             feasible = (
                 (not already)
                 and pid != self.end_id
@@ -328,36 +371,92 @@ class WaypointBusEnv(gym.Env):
             marginal = t.mask_score(new_bits) if math.isfinite(t_to) else 0.0
             extra_s = (
                 max(t_to + t_back - direct_back, 1.0)
-                if math.isfinite(t_to) and math.isfinite(t_back) and math.isfinite(direct_back)
+                if math.isfinite(t_to)
+                and math.isfinite(t_back)
+                and math.isfinite(direct_back)
                 else max_dt_scale
             )
             d_m = float(dist_row[pidx])
             n_m = float(nar_row[pidx])
 
+            min_other = float("inf")
+            cluster_score_5m = 0.0
+            if (
+                (not already)
+                and pid != self.end_id
+                and pid != self.cur_id
+                and t.snapped_nodes[pid] != end_node
+            ):
+                dur_from_i = t.dur[slot][pidx]
+                for j, active_j in enumerate(uncollected_flags):
+                    if j == i or not active_j:
+                        continue
+                    other_idx = t.point_index[t.poi_ids[j]]
+                    dt_ij = float(dur_from_i[other_idx])
+                    if math.isfinite(dt_ij):
+                        if dt_ij < min_other:
+                            min_other = dt_ij
+                        if dt_ij <= 300.0:
+                            cluster_score_5m += float(t.poi_scores[j])
+
             feat[i, 0] = 1.0 if feasible else 0.0
             feat[i, 1] = 1.0 if already else 0.0
             feat[i, 2] = np.clip(marginal / 10.0, 0.0, 5.0)
-            feat[i, 3] = np.clip(t_to / max_dt_scale, 0.0, 2.0) if math.isfinite(t_to) else 2.0
-            feat[i, 4] = np.clip(t_back / max_dt_scale, 0.0, 2.0) if math.isfinite(t_back) else 2.0
+            feat[i, 3] = (
+                np.clip(t_to / max_dt_scale, 0.0, 2.0) if math.isfinite(t_to) else 2.0
+            )
+            feat[i, 4] = (
+                np.clip(t_back / max_dt_scale, 0.0, 2.0)
+                if math.isfinite(t_back)
+                else 2.0
+            )
             feat[i, 5] = np.clip(extra_s / max_dt_scale, 0.0, 2.0)
             feat[i, 6] = np.clip((marginal * 60.0) / max(extra_s, 1.0), 0.0, 5.0)
             feat[i, 7] = (n_m / d_m) if d_m > 0 else 0.0
+            feat[i, 8] = (
+                np.clip(min_other / max_dt_scale, 0.0, 2.0)
+                if math.isfinite(min_other)
+                else 2.0
+            )
+            feat[i, 9] = np.clip(cluster_score_5m / 20.0, 0.0, 3.0)
+            feat[i, 10] = (
+                np.clip((marginal * 60.0) / max(t_to, 1.0), 0.0, 5.0)
+                if math.isfinite(t_to)
+                else 0.0
+            )
 
         # Hành động kết thúc (về thẳng end): luôn mở nếu còn đường hợp lệ, hoặc làm fallback an toàn.
         can_finish = math.isfinite(direct_back) and (
             self.elapsed + direct_back <= self.budget + 1e-6
         )
-        valid_mask[self.finish_action] = can_finish or (not valid_mask[: self.n_poi].any())
+        valid_mask[self.finish_action] = can_finish or (
+            not valid_mask[: self.n_poi].any()
+        )
 
-        tod = 2.0 * math.pi * ((self.start_minute + self.elapsed / 60.0) % 1440) / 1440.0
+        tod = (
+            2.0 * math.pi * ((self.start_minute + self.elapsed / 60.0) % 1440) / 1440.0
+        )
         collected_count = sum(
             1 for bit in t.poi_bits if self.collected_mask & (1 << bit)
         )
         glob = np.array(
             [
                 remain / max(self.budget, 1e-6),
-                np.clip((remain - (direct_back if math.isfinite(direct_back) else self.budget)) / max(self.budget, 1e-6), 0.0, 1.0),
-                np.clip((direct_back if math.isfinite(direct_back) else self.budget) / max(self.budget, 1e-6), 0.0, 1.0),
+                np.clip(
+                    (
+                        remain
+                        - (direct_back if math.isfinite(direct_back) else self.budget)
+                    )
+                    / max(self.budget, 1e-6),
+                    0.0,
+                    1.0,
+                ),
+                np.clip(
+                    (direct_back if math.isfinite(direct_back) else self.budget)
+                    / max(self.budget, 1e-6),
+                    0.0,
+                    1.0,
+                ),
                 math.sin(tod),
                 math.cos(tod),
                 collected_count / max(self.n_poi, 1),
@@ -367,7 +466,17 @@ class WaypointBusEnv(gym.Env):
             dtype=np.float32,
         )
         self._mask = valid_mask
-        return np.concatenate([feat.ravel(), glob])
+        parts = [feat.ravel(), glob]
+        if self.include_pairwise and self.n_poi > 0:
+            sub_dur = t.dur[slot][np.ix_(self._poi_indices, self._poi_indices)]
+            pair_mat = np.where(
+                np.isfinite(sub_dur),
+                np.clip(sub_dur / max_dt_scale, 0.0, 2.0),
+                2.0,
+            ).astype(np.float32)
+            np.fill_diagonal(pair_mat, 0.0)
+            parts.append(pair_mat.ravel())
+        return np.concatenate(parts)
 
     def action_masks(self) -> np.ndarray:
         """Trả về action mask hợp lệ cho ``MaskablePPO``."""
@@ -472,30 +581,47 @@ def train_waypoint(
     gamma: float = 0.99,
     gae_lambda: float = 0.95,
     clip_range: float = 0.2,
-    ent_coef: float = 0.01,
+    clip_range_vf: float = 0.2,
+    ent_coef: float = 0.02,
+    min_ent_coef: float = 0.008,
     vf_coef: float = 0.5,
     max_grad_norm: float = 0.5,
+    target_kl: float | None = 0.03,
     hidden: int = 128,
+    num_heads: int = 4,
     seed: int = 0,
     checkpoint: Path | None = CHECKPOINT_WAYPOINT,
     verbose: bool = False,
     log: Callable[[str], None] = print,
     **env_kwargs: Any,
 ) -> MaskablePPO:
-    """Huấn luyện PPO ở mức waypoint bằng vòng lặp thu lô episode + GAE + PPO-clip."""
+    """Huấn luyện PPO ở mức waypoint với ``WaypointAttentionPolicy`` và cắt gradient tách biệt."""
     env = WaypointBusEnv(table, **env_kwargs)
     model = MaskablePPO(
-        "MlpPolicy",
+        WaypointAttentionPolicy,
         DummyVecEnv([lambda: WaypointBusEnv(table, **env_kwargs)]),
         learning_rate=learning_rate,
-        policy_kwargs={"net_arch": {"pi": [hidden, hidden], "vf": [hidden, hidden]}},
+        policy_kwargs={
+            "hidden_dim": hidden,
+            "num_heads": num_heads,
+            "cand_features": WAYPOINT_CAND_FEATURES,
+            "global_features": WAYPOINT_GLOBAL_FEATURES,
+            "use_pairwise_bias": env.include_pairwise,
+        },
         seed=seed,
         device="cpu",
     )
     rng = np.random.default_rng(seed)
     total_steps = 0
+    ent_floor = min(float(min_ent_coef), float(ent_coef))
 
     for epoch in range(1, epochs + 1):
+        progress = (epoch - 1) / max(epochs, 1)
+        lr_now = learning_rate * (1.0 - 0.9 * progress)
+        ent_now = ent_coef + (ent_floor - ent_coef) * progress
+        for group in model.policy.optimizer.param_groups:
+            group["lr"] = lr_now
+
         episodes = []
         for _ in range(episodes_per_epoch):
             ep = run_episode(
@@ -507,7 +633,7 @@ def train_waypoint(
             )
             episodes.append(ep)
         parts: dict[str, list[np.ndarray]] = {
-            k: [] for k in ("obs", "act", "mask", "logp", "adv", "ret")
+            k: [] for k in ("obs", "act", "mask", "logp", "adv", "ret", "val")
         }
         for ep in episodes:
             adv, ret = compute_gae(
@@ -520,6 +646,7 @@ def train_waypoint(
                 ("logp", ep["logp"]),
                 ("adv", adv),
                 ("ret", ret),
+                ("val", ep["value"]),
             ):
                 parts[k].append(np.asarray(v))
         batch = {k: np.concatenate(v) for k, v in parts.items()}
@@ -530,16 +657,19 @@ def train_waypoint(
             update_passes,
             batch_size,
             clip_range,
-            ent_coef,
+            ent_now,
             vf_coef,
             max_grad_norm,
+            clip_range_vf=clip_range_vf,
+            target_kl=target_kl,
         )
         log(
             f"[epoch {epoch:3d}/{epochs}] steps={total_steps} | "
             f"mean_score={np.mean([e['info']['score'] for e in episodes]):.2f} "
             f"mean_pois={np.mean([e['info']['pois'] for e in episodes]):.2f} "
             f"success={np.mean([e['info']['success'] for e in episodes]):.2f} "
-            f"pi_loss={stats['policy_loss']:.3f} vf_loss={stats['value_loss']:.3f}"
+            f"pi_loss={stats['policy_loss']:.3f} vf_loss={stats['value_loss']:.3f} "
+            f"kl={stats['approx_kl']:.4f} ent={stats['entropy']:.3f}"
         )
 
     if checkpoint is not None:
@@ -596,20 +726,72 @@ def evaluate_waypoint(
     model: MaskablePPO | None = None,
     episodes: int = 30,
     seed: int = 1000,
+    *,
+    num_rollouts: int = 1,
+    temperature: float = 1.2,
     **env_kwargs: Any,
 ) -> dict[str, Any]:
     """Đánh giá chuẩn các chính sách waypoint trên cùng ``episodes`` kịch bản cố định."""
-    pick, env = WAYPOINT_POLICIES[policy], WaypointBusEnv(table, **env_kwargs)
+    if (
+        isinstance(num_rollouts, bool)
+        or not isinstance(num_rollouts, int)
+        or num_rollouts < 1
+    ):
+        raise ValueError("num_rollouts must be a positive integer")
+    if temperature <= 0.0:
+        raise ValueError("temperature must be positive")
+    resolved_env_kwargs = dict(env_kwargs)
+    if (
+        policy == "ppo"
+        and model is not None
+        and "include_pairwise" not in resolved_env_kwargs
+    ):
+        resolved_env_kwargs["include_pairwise"] = infer_waypoint_pairwise(
+            model, len(table.poi_ids)
+        )
+    pick, env = WAYPOINT_POLICIES[policy], WaypointBusEnv(table, **resolved_env_kwargs)
     rng = np.random.default_rng(seed)
     scores, wins, pois, narrows = [], [], [], []
     for ep in range(episodes):
-        obs, _ = env.reset(seed=seed + ep)
-        done, info = False, {}
-        while not done:
-            obs, _, term, trunc, info = env.step(
-                pick(obs, env.action_masks(), rng, model)
-            )
-            done = term or trunc
+        if policy == "ppo" and num_rollouts > 1:
+            assert model is not None
+            best_info: dict[str, Any] | None = None
+            best_ret = -float("inf")
+            for k in range(num_rollouts):
+                obs, _ = env.reset(seed=seed + ep)
+                done, info, ep_ret = False, {}, 0.0
+                r_rng = np.random.default_rng(seed + ep * 1009 + k)
+                temp = (
+                    1.0
+                    if num_rollouts <= 2
+                    else 1.0 + (temperature - 1.0) * (k - 1) / (num_rollouts - 2)
+                )
+                while not done:
+                    mask = env.action_masks()
+                    if k == 0:
+                        act = _pick_wp_ppo(obs, mask, r_rng, model)
+                    else:
+                        act = sample_masked_action(
+                            model, obs, mask, r_rng, temperature=temp
+                        )
+                    obs, r, term, trunc, info = env.step(act)
+                    ep_ret += r
+                    done = term or trunc
+                if best_info is None or (info["success"], ep_ret) > (
+                    best_info["success"],
+                    best_ret,
+                ):
+                    best_info, best_ret = info, ep_ret
+            assert best_info is not None
+            info = best_info
+        else:
+            obs, _ = env.reset(seed=seed + ep)
+            done, info = False, {}
+            while not done:
+                obs, _, term, trunc, info = env.step(
+                    pick(obs, env.action_masks(), rng, model)
+                )
+                done = term or trunc
         scores.append(info["score"])
         wins.append(info["success"])
         pois.append(info["pois"])
@@ -629,10 +811,27 @@ class PoiPPOSolver(PoiBaseSolver):
     name = "ppo"
 
     def __init__(
-        self, checkpoint: str | Path, *, model: MaskablePPO | None = None
+        self,
+        checkpoint: str | Path,
+        *,
+        model: MaskablePPO | None = None,
+        num_rollouts: int = 1,
+        local_search: bool = True,
+        temperature: float = 1.2,
     ) -> None:
+        if (
+            isinstance(num_rollouts, bool)
+            or not isinstance(num_rollouts, int)
+            or num_rollouts < 1
+        ):
+            raise ValueError("num_rollouts must be a positive integer")
+        if temperature <= 0.0:
+            raise ValueError("temperature must be positive")
         self.checkpoint = Path(checkpoint)
         self.model = model
+        self.num_rollouts = num_rollouts
+        self.local_search = local_search
+        self.temperature = float(temperature)
 
     @staticmethod
     def _problem_observation(
@@ -643,6 +842,8 @@ class PoiPPOSolver(PoiBaseSolver):
         elapsed: float,
         collected_mask: int,
         steps: int,
+        *,
+        include_pairwise: bool = False,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Dựng vector quan sát và action mask trực tiếp từ ``RoadProblem`` (bảo đảm quy tắc đích sink)."""
         graph = problem.graph
@@ -651,6 +852,7 @@ class PoiPPOSolver(PoiBaseSolver):
         max_steps = n_poi + 1
         remain = max(problem.budget_s - elapsed, 0.0)
         max_dt_scale = max(problem.budget_s, 60.0)
+        cur_slot = slot_of((problem.start_minute + int(elapsed // 60)) % 1440)
 
         direct_conn = problem.timed_connection(cur_id, problem.end, elapsed)
         direct_back = (
@@ -660,6 +862,13 @@ class PoiPPOSolver(PoiBaseSolver):
         feat = np.zeros((n_poi, WAYPOINT_CAND_FEATURES), dtype=np.float32)
         valid_mask = np.zeros(n_poi + 1, dtype=bool)
         end_node = graph.snapped[problem.end]
+        uncollected_flags = [
+            not bool(collected_mask & (1 << poi_bits[j]))
+            and poi_ids[j] != problem.end
+            and poi_ids[j] in graph.snapped
+            and graph.snapped[poi_ids[j]] != end_node
+            for j in range(n_poi)
+        ]
 
         for i, pid in enumerate(poi_ids):
             bit = poi_bits[i]
@@ -670,6 +879,8 @@ class PoiPPOSolver(PoiBaseSolver):
             marginal = 0.0
             d_m = 0.0
             n_m = 0.0
+            min_other = float("inf")
+            cluster_score_5m = 0.0
 
             if (
                 not already
@@ -692,20 +903,50 @@ class PoiPPOSolver(PoiBaseSolver):
                     d_m = leg_to.distance_m
                     n_m = leg_to.weighted_m - leg_to.distance_m
 
+                for j, active_j in enumerate(uncollected_flags):
+                    if j == i or not active_j:
+                        continue
+                    other_leg = problem.leg(pid, poi_ids[j], cur_slot)
+                    if other_leg is not None:
+                        dt_ij = other_leg.duration_s
+                        if dt_ij < min_other:
+                            min_other = dt_ij
+                        if dt_ij <= 300.0:
+                            cluster_score_5m += float(graph.scores[poi_bits[j]])
+
             valid_mask[i] = feasible
             extra_s = (
                 max(t_to + t_back - direct_back, 1.0)
-                if math.isfinite(t_to) and math.isfinite(t_back) and math.isfinite(direct_back)
+                if math.isfinite(t_to)
+                and math.isfinite(t_back)
+                and math.isfinite(direct_back)
                 else max_dt_scale
             )
             feat[i, 0] = 1.0 if feasible else 0.0
             feat[i, 1] = 1.0 if already else 0.0
             feat[i, 2] = np.clip(marginal / 10.0, 0.0, 5.0)
-            feat[i, 3] = np.clip(t_to / max_dt_scale, 0.0, 2.0) if math.isfinite(t_to) else 2.0
-            feat[i, 4] = np.clip(t_back / max_dt_scale, 0.0, 2.0) if math.isfinite(t_back) else 2.0
+            feat[i, 3] = (
+                np.clip(t_to / max_dt_scale, 0.0, 2.0) if math.isfinite(t_to) else 2.0
+            )
+            feat[i, 4] = (
+                np.clip(t_back / max_dt_scale, 0.0, 2.0)
+                if math.isfinite(t_back)
+                else 2.0
+            )
             feat[i, 5] = np.clip(extra_s / max_dt_scale, 0.0, 2.0)
             feat[i, 6] = np.clip((marginal * 60.0) / max(extra_s, 1.0), 0.0, 5.0)
             feat[i, 7] = (n_m / d_m) if d_m > 0 else 0.0
+            feat[i, 8] = (
+                np.clip(min_other / max_dt_scale, 0.0, 2.0)
+                if math.isfinite(min_other)
+                else 2.0
+            )
+            feat[i, 9] = np.clip(cluster_score_5m / 20.0, 0.0, 3.0)
+            feat[i, 10] = (
+                np.clip((marginal * 60.0) / max(t_to, 1.0), 0.0, 5.0)
+                if math.isfinite(t_to)
+                else 0.0
+            )
 
         can_finish = math.isfinite(direct_back) and (
             elapsed + direct_back <= problem.budget_s + 1e-7
@@ -718,7 +959,14 @@ class PoiPPOSolver(PoiBaseSolver):
             [
                 remain / max(problem.budget_s, 1e-6),
                 np.clip(
-                    (remain - (direct_back if math.isfinite(direct_back) else problem.budget_s))
+                    (
+                        remain
+                        - (
+                            direct_back
+                            if math.isfinite(direct_back)
+                            else problem.budget_s
+                        )
+                    )
                     / max(problem.budget_s, 1e-6),
                     0.0,
                     1.0,
@@ -737,52 +985,137 @@ class PoiPPOSolver(PoiBaseSolver):
             ],
             dtype=np.float32,
         )
-        return np.concatenate([feat.ravel(), glob]), valid_mask
+        parts = [feat.ravel(), glob]
+        if include_pairwise and n_poi > 0:
+            pair_mat = np.full((n_poi, n_poi), 2.0, dtype=np.float32)
+            for i in range(n_poi):
+                pair_mat[i, i] = 0.0
+                for j in range(n_poi):
+                    if i == j:
+                        continue
+                    leg_ij = problem.leg(poi_ids[i], poi_ids[j], cur_slot)
+                    if leg_ij is not None:
+                        pair_mat[i, j] = np.float32(
+                            np.clip(leg_ij.duration_s / max_dt_scale, 0.0, 2.0)
+                        )
+            parts.append(pair_mat.ravel())
+        return np.concatenate(parts), valid_mask
 
-    def solve(self, context: PoiContext, request: RouteRequest) -> RoadResult:
-        road_graph = context.road_graph
-        problem = context.problem
+    @staticmethod
+    def _polish_route(
+        problem: RoadProblem,
+        current: RoadResult,
+        *,
+        max_passes: int = 3,
+        check_cancelled: Callable[[], None] | None = None,
+    ) -> RoadResult:
+        """Cải thiện hậu kỳ tuyến waypoint bằng 2-opt, dịch chuyển, hoán đổi POI và chèn tham lam."""
+        best = current
+        best_key = PoiACOSolver._result_key(best)
+        for _ in range(max_passes):
+            improved = False
+            n = len(best.route)
+            for i in range(1, n - 2):
+                if check_cancelled is not None:
+                    check_cancelled()
+                for j in range(i + 1, n - 1):
+                    trial = (
+                        list(best.route[:i])
+                        + list(reversed(best.route[i : j + 1]))
+                        + list(best.route[j + 1 :])
+                    )
+                    cand = problem.evaluate(trial)
+                    if cand is not None:
+                        cand_key = PoiACOSolver._result_key(cand)
+                        if cand_key > best_key:
+                            best, best_key, improved = cand, cand_key, True
 
-        poi_pairs = [
-            (bit, pid)
-            for bit, pid in enumerate(road_graph.pois)
-            if pid in road_graph.snapped
-        ]
-        poi_ids = [pid for _, pid in poi_pairs]
-        poi_bits = [bit for bit, _ in poi_pairs]
+            n = len(best.route)
+            for i in range(1, n - 1):
+                if check_cancelled is not None:
+                    check_cancelled()
+                base = list(best.route[:i]) + list(best.route[i + 1 :])
+                point = best.route[i]
+                for j in range(1, len(base)):
+                    if j == i:
+                        continue
+                    trial = base[:j] + [point] + base[j:]
+                    cand = problem.evaluate(trial)
+                    if cand is not None:
+                        cand_key = PoiACOSolver._result_key(cand)
+                        if cand_key > best_key:
+                            best, best_key, improved = cand, cand_key, True
+
+            unused = [poi for poi in problem.candidates if poi not in best.route]
+            for i in range(1, len(best.route) - 1):
+                if check_cancelled is not None:
+                    check_cancelled()
+                for poi in unused:
+                    if poi in best.route:
+                        continue
+                    trial = list(best.route)
+                    trial[i] = poi
+                    cand = problem.evaluate(trial)
+                    if cand is not None:
+                        cand_key = PoiACOSolver._result_key(cand)
+                        if cand_key > best_key:
+                            best, best_key, improved = cand, cand_key, True
+
+            if check_cancelled is not None:
+                check_cancelled()
+            repaired = PoiACOSolver._aco_repair(problem, best)
+            rep_key = PoiACOSolver._result_key(repaired)
+            if rep_key > best_key:
+                best, best_key, improved = repaired, rep_key, True
+
+            if not improved:
+                break
+        return best
+
+    def _rollout_once(
+        self,
+        problem: RoadProblem,
+        model: MaskablePPO,
+        poi_ids: list[str],
+        poi_bits: list[int],
+        request: RouteRequest,
+        *,
+        deterministic: bool,
+        rng: np.random.Generator | None,
+        include_pairwise: bool = False,
+        temperature: float = 1.0,
+    ) -> RoadResult | None:
         n_poi = len(poi_ids)
-
-        model = self.model
-        if model is None:
-            if not self.checkpoint.is_file():
-                raise FileNotFoundError(f"Waypoint PPO checkpoint not found: {self.checkpoint}")
-            model = MaskablePPO.load(self.checkpoint, device="cpu")
-
-        expected_obs = (n_poi * WAYPOINT_CAND_FEATURES + WAYPOINT_GLOBAL_FEATURES,)
-        if tuple(model.observation_space.shape or ()) != expected_obs:
-            raise ValueError(
-                f"Checkpoint '{self.checkpoint}' has observation shape "
-                f"{model.observation_space.shape}, expected {expected_obs}"
-            )
-        if getattr(model.action_space, "n", None) != n_poi + 1:
-            raise ValueError(
-                f"Checkpoint '{self.checkpoint}' has action space {model.action_space}, "
-                f"expected Discrete({n_poi + 1})"
-            )
-
         cur_id = request.start
         elapsed = 0.0
-        collected_mask = int(road_graph.node_mask(road_graph.snapped[request.start]))
+        collected_mask = int(
+            problem.graph.node_mask(problem.graph.snapped[request.start])
+        )
         route: list[str] = [request.start]
         steps = 0
 
         while steps < n_poi + 1:
             request.check_cancelled()
             obs, mask = self._problem_observation(
-                problem, poi_ids, poi_bits, cur_id, elapsed, collected_mask, steps
+                problem,
+                poi_ids,
+                poi_bits,
+                cur_id,
+                elapsed,
+                collected_mask,
+                steps,
+                include_pairwise=include_pairwise,
             )
-            action_arr, _ = model.predict(obs, action_masks=mask, deterministic=True)
-            action = int(action_arr)
+            if deterministic:
+                action_arr, _ = model.predict(
+                    obs, action_masks=mask, deterministic=True
+                )
+                action = int(action_arr)
+            else:
+                assert rng is not None
+                action = sample_masked_action(
+                    model, obs, mask, rng, temperature=temperature
+                )
             if action == n_poi:
                 route.append(request.end)
                 break
@@ -800,8 +1133,76 @@ class PoiPPOSolver(PoiBaseSolver):
             if route[-1] != request.end:
                 route.append(request.end)
 
-        result = problem.evaluate(route)
-        return result if result is not None else problem.direct
+        return problem.evaluate(route)
+
+    def solve(self, context: PoiContext, request: RouteRequest) -> RoadResult:
+        road_graph = context.road_graph
+        problem = context.problem
+
+        poi_pairs = [
+            (bit, pid)
+            for bit, pid in enumerate(road_graph.pois)
+            if pid in road_graph.snapped
+        ]
+        poi_ids = [pid for _, pid in poi_pairs]
+        poi_bits = [bit for bit, _ in poi_pairs]
+        n_poi = len(poi_ids)
+
+        model = self.model
+        if model is None:
+            if not self.checkpoint.is_file():
+                raise FileNotFoundError(
+                    f"Waypoint PPO checkpoint not found: {self.checkpoint}"
+                )
+            model = MaskablePPO.load(self.checkpoint, device="cpu")
+
+        if getattr(model.action_space, "n", None) != n_poi + 1:
+            raise ValueError(
+                f"Checkpoint '{self.checkpoint}' has action space {model.action_space}, "
+                f"expected Discrete({n_poi + 1})"
+            )
+        include_pairwise = infer_waypoint_pairwise(model, n_poi)
+
+        best: RoadResult | None = None
+        best_key: Any = None
+        for rollout_idx in range(self.num_rollouts):
+            deterministic = rollout_idx == 0
+            rng = (
+                None
+                if deterministic
+                else np.random.default_rng(request.seed + rollout_idx)
+            )
+            temp = (
+                1.0
+                if (deterministic or self.num_rollouts <= 2)
+                else 1.0
+                + (self.temperature - 1.0) * (rollout_idx - 1) / (self.num_rollouts - 2)
+            )
+            result = self._rollout_once(
+                problem,
+                model,
+                poi_ids,
+                poi_bits,
+                request,
+                deterministic=deterministic,
+                rng=rng,
+                include_pairwise=include_pairwise,
+                temperature=temp,
+            )
+            if result is None:
+                continue
+            # Polish before ranking: local search lifts different seeds by
+            # different amounts, so ranking raw rollouts can pick a seed whose
+            # polished route is worse (best-of-N must never lose to N=1).
+            if self.local_search:
+                result = self._polish_route(
+                    problem, result, check_cancelled=request.check_cancelled
+                )
+            cand_key = PoiACOSolver._result_key(result)
+            if best is None or cand_key > best_key:
+                best, best_key = result, cand_key
+
+        return best if best is not None else problem.direct
 
 
 _problem_observation = PoiPPOSolver._problem_observation
@@ -818,6 +1219,10 @@ def infer_waypoint_route(
     *,
     budget_min: float = 240.0,
     start_minute: int = 480,
+    seed: int = 0,
+    num_rollouts: int = 1,
+    local_search: bool = True,
+    temperature: float = 1.2,
     cancelled: Callable[[], bool] = lambda: False,
     reduced_dir: Path = REDUCED_DIR,
     use_reduced: bool = True,
@@ -826,16 +1231,23 @@ def infer_waypoint_route(
     problem: RoadProblem | None = None,
     model: MaskablePPO | None = None,
 ) -> dict[str, Any]:
-    """Suy luận lộ trình waypoint bằng PPO và đánh giá/vẽ hoàn toàn qua ``RoadProblem``."""
+    """Suy luận lộ trình waypoint bằng PPO (hỗ trợ Best-of-N) và đánh giá qua ``RoadProblem``."""
     request = RouteRequest(
         start=start,
         end=end,
         budget_min=budget_min,
         start_minute=start_minute,
+        seed=seed,
         workers=workers,
         cancelled=cancelled,
     )
-    solver = PoiPPOSolver(checkpoint, model=model)
+    solver = PoiPPOSolver(
+        checkpoint,
+        model=model,
+        num_rollouts=num_rollouts,
+        local_search=local_search,
+        temperature=temperature,
+    )
     context = None
     if road_graph is not None and problem is not None:
         context = PoiContext(road_graph=road_graph, problem=problem)

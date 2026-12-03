@@ -20,7 +20,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from busroute.routing.ppo_env import BusRouteEnv, GraphData
+from busroute.routing.ppo_env import BusRouteEnv, GraphData, infer_edge_features
 from busroute.routing.ppo_train import POLICIES
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -144,7 +144,10 @@ def rollout_trace(
         raise ValueError("Cần truyền mô hình MaskablePPO khi chạy chính sách 'ppo'")
 
     pick = POLICIES[policy_name]
-    env = BusRouteEnv(graph, **env_kwargs)
+    resolved_kwargs = dict(env_kwargs)
+    if policy_name == "ppo" and model is not None and "edge_features" not in resolved_kwargs:
+        resolved_kwargs["edge_features"] = infer_edge_features(model, graph.max_degree)
+    env = BusRouteEnv(graph, **resolved_kwargs)
     options: dict[str, Any] = {}
     if start is not None:
         options["start"] = start

@@ -293,6 +293,7 @@ def _run_poi_mode(
     iterations: int,
     seed: int,
     workers: int,
+    ppo_rollouts: int,
     poi_checkpoint: str | Path | None,
     nodes_p: Path,
     edges_p: Path,
@@ -436,7 +437,7 @@ def _run_poi_mode(
                         t_solve = time.perf_counter()
                         try:
                             snapshot = PoiPPOSolver(
-                                ckpt_path, model=wp_model
+                                ckpt_path, model=wp_model, num_rollouts=ppo_rollouts
                             ).solve_snapshot(request, context=poi_ctx)
                             by_alg["ppo"] = metrics_from_snapshot(
                                 "ppo",
@@ -470,6 +471,7 @@ def _run_street_mode(
     seed: int,
     workers: int,
     safety_margin: float,
+    ppo_rollouts: int,
     mode: str,
     use_reduced: bool,
     edge_checkpoint: str | Path | None,
@@ -569,7 +571,7 @@ def _run_street_mode(
                 t_solve = time.perf_counter()
                 try:
                     snapshot = StreetPPOSolver(
-                        ckpt_path, model=edge_model
+                        ckpt_path, model=edge_model, num_rollouts=ppo_rollouts
                     ).solve_snapshot(request, context=street_ctx)
                     by_alg["ppo"] = metrics_from_snapshot(
                         "ppo",
@@ -608,6 +610,7 @@ def compare_algorithms(
     seed: int = 0,
     workers: int = 1,
     safety_margin: float = 1.05,
+    ppo_rollouts: int = 16,
     nodes_path: str | Path = DEFAULT_NODES,
     edges_path: str | Path = DEFAULT_EDGES,
     widths_path: str | Path = DEFAULT_WIDTHS,
@@ -626,6 +629,8 @@ def compare_algorithms(
         raise ValueError("workers must be a positive integer")
     if not math.isfinite(safety_margin) or safety_margin < 1.0:
         raise ValueError("safety_margin must be finite and >= 1.0")
+    if isinstance(ppo_rollouts, bool) or not isinstance(ppo_rollouts, int) or ppo_rollouts < 1:
+        raise ValueError("ppo_rollouts must be a positive integer")
 
     points_list = list(points) if points is not None else configured_points()
     point_map = {p["id"]: p for p in points_list}
@@ -670,6 +675,7 @@ def compare_algorithms(
                     iterations,
                     seed,
                     workers,
+                    ppo_rollouts,
                     resolved_poi_ckpt,
                     nodes_p,
                     edges_p,
@@ -692,6 +698,7 @@ def compare_algorithms(
                     seed,
                     workers,
                     safety_margin,
+                    ppo_rollouts,
                     "street-reduced",
                     True,
                     checkpoint,
@@ -716,6 +723,7 @@ def compare_algorithms(
                     seed,
                     workers,
                     safety_margin,
+                    ppo_rollouts,
                     "street-full",
                     False,
                     full_checkpoint,
@@ -742,6 +750,7 @@ def compare_algorithms(
             "seed": seed,
             "workers": workers,
             "safety_margin": float(safety_margin),
+            "ppo_rollouts": ppo_rollouts,
             "modes": list(mode_list),
             "algorithms": list(alg_list),
             "poi_checkpoint": (
@@ -818,15 +827,15 @@ def format_report(report: dict[str, Any], *, show_pois: bool = False) -> str:
         "Mode",
         "Algorithm",
         "Status",
-        "Time(m)",
+        "Time(min)",
         "Budget%",
         "POIs",
         "Score",
-        "Dist(km)",
-        "Score/m",
+        "Distance(km)",
+        "Score/min",
         "Score/km",
         "Narrow(m)",
-        "UnkW(m)",
+        "UnknownWidth(m)",
         "Speed(km/h)",
         "Solve(s)",
     ]
@@ -882,7 +891,12 @@ def format_report(report: dict[str, Any], *, show_pois: bool = False) -> str:
             f"{val:{align[idx]}{widths[idx]}}" for idx, val in enumerate(values)
         )
 
-    lines.append(render_row(headers))
+    header_line = render_row(headers)
+    line_width = max(130, len(header_line))
+    lines[0] = "=" * line_width
+    lines[-1] = "-" * line_width
+
+    lines.append(header_line)
     lines.append("  ".join("-" * w for w in widths))
     prev_mode: str | None = None
     for r in rows:
@@ -893,7 +907,7 @@ def format_report(report: dict[str, Any], *, show_pois: bool = False) -> str:
 
     errors = [row for row in results if row["status"] != "ok"]
     if errors:
-        lines.append("-" * 130)
+        lines.append("-" * line_width)
         lines.append("Errors:")
         for row in errors:
             lines.append(f"  - [{row.get('mode', 'poi')}] {row['algorithm']}: {row['error']}")
@@ -920,11 +934,11 @@ def format_report(report: dict[str, Any], *, show_pois: bool = False) -> str:
                 f"  - {label}: {who} ({format(entry['value'], fmt)}{unit})"
             )
     if highlight_lines:
-        lines.append("-" * 130)
+        lines.append("-" * line_width)
         lines.append("Highlights:")
         lines.extend(highlight_lines)
 
-    lines.append("-" * 130)
+    lines.append("-" * line_width)
     lines.append(
         "Note: all modes credit POIs snapped to visited nodes (matching find_route); "
         "'poi' plans over precomputed POI legs on the reduced graph, while 'street-reduced' "
@@ -934,7 +948,7 @@ def format_report(report: dict[str, Any], *, show_pois: bool = False) -> str:
     if show_pois:
         ok_rows = [row for row in results if row["status"] == "ok"]
         if ok_rows:
-            lines.append("-" * 130)
+            lines.append("-" * line_width)
             lines.append("Routes & Collected POIs:")
             for row in ok_rows:
                 route_str = " -> ".join(row["route"])
@@ -945,7 +959,7 @@ def format_report(report: dict[str, Any], *, show_pois: bool = False) -> str:
                 )
                 lines.append(f"    collected ({row['poi_count']}): {pois_str}")
 
-    lines.append("=" * 130)
+    lines.append("=" * line_width)
     return "\n".join(lines)
 
 
