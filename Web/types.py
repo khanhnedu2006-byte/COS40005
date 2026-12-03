@@ -1,16 +1,18 @@
 """Typed JSON contracts shared by the web API and solver-process bridge.
 
-Coordinate tuples become JSON arrays during serialization. Optional event
-fields depend on the algorithm and action; ``event`` is always present.
+Coordinate tuples become JSON arrays during serialization. Only completed
+routes cross the solver-process boundary; intermediate search states stay local.
 """
 
 from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-from typing_extensions import TypeAliasType, TypedDict
+from typing_extensions import NotRequired, TypeAliasType, TypedDict
 
-AlgorithmName: TypeAlias = Literal["alns", "vns", "aco", "dijkstra"]
+AlgorithmName: TypeAlias = Literal[
+    "alns", "vns", "aco", "dijkstra", "ppo"
+]
 RunStatus: TypeAlias = Literal["running", "result", "error", "stopped"]
 GraphStatus: TypeAlias = Literal["loading", "ready", "error"]
 Coordinate: TypeAlias = tuple[float, float]
@@ -29,19 +31,44 @@ class RouteReference(TypedDict):
     route: list[str]
 
 
+class LineGeometry(TypedDict):
+    """GeoJSON geometry for the road route."""
+
+    type: Literal["LineString"]
+    coordinates: list[Coordinate]
+
+
+class RoadInstruction(TypedDict):
+    """Estimated manoeuvre and distance along a road."""
+
+    action: str
+    road: str
+    distance_m: float
+    coordinate: Coordinate
+    coordinates: list[Coordinate]
+
+
 class RouteSnapshot(RouteReference):
-    """Serialized route and its matrix-derived objective values.
+    """Serialized road route and its measured values.
 
     Attributes:
-        route: Ordered point IDs; expansion snapshots may be partial paths.
+        route: Ordered point IDs from start through destination.
         score: Score of unique selected and passed POIs.
-        duration_min: Elapsed travel time in minutes.
+        distance_km: Total unpenalized road distance in kilometres.
         collected: Sorted unique POI IDs credited to the route.
+        geometry: Approximate road geometry between graph nodes.
+        narrow_m: Length of roads with a known width below 5.5 metres.
+        unknown_width_m: Length of roads without an unambiguous width.
     """
 
     score: float
+    distance_km: float
     duration_min: float
     collected: list[str]
+    geometry: LineGeometry
+    narrow_m: float
+    unknown_width_m: float
+    instructions: list[RoadInstruction]
 
 
 class SearchParameters(TypedDict):
@@ -51,67 +78,35 @@ class SearchParameters(TypedDict):
         algorithm: Solver key accepted by the web application.
         start: Starting point ID in the selected matrix.
         end: Distinct destination ID in the selected matrix.
+        budget_min: Positive estimated travel-time budget in minutes.
         departure: Local departure time in HH:MM format.
-        budget_min: Positive travel-time budget in minutes.
-        iterations: Search iterations; ignored by Dijkstra.
-        seed: Reproducible random seed; ignored by Dijkstra.
+        iterations: Search iterations used by ALNS, VNS and ACO.
+        seed: Reproducible random seed used by ALNS, VNS and ACO.
+        checkpoint: Saved ZIP checkpoint for the selected PPO solver.
     """
 
     algorithm: AlgorithmName
     start: str
     end: str
-    departure: str
     budget_min: float
+    departure: str
     iterations: int
     seed: int
+    checkpoint: NotRequired[str | None]
 
 
-class EventHeader(TypedDict):
-    """Required discriminator for every search-progress record."""
-
-    event: str
-
-
-class SearchEvent(EventHeader, total=False):
-    """Sparse versioned progress record for heuristic or label-search actions.
+class RunStatusPayload(TypedDict):
+    """Current computation state and its final route, without search history.
 
     Attributes:
-        version: Wire-format version assigned by the parent process.
-        sequence: Monotonic event number, starting at one for each run.
-        algorithm: Solver producing the event.
-        best: Best feasible complete route found so far.
-        current: Current accepted route.
-        candidate: Candidate route or expanded partial path.
-        action: Selected operator action, such as insert or expand.
-        expanded: Number of Dijkstra labels popped from its priority queue.
-        queued: Number of pending labels after the expansion.
-        message: Explanation of a terminal error or failed operation.
+        status: Running, successful, failed, or cancelled computation.
+        result: Completed road route after success, otherwise None.
+        message: Failure explanation, otherwise None.
     """
 
-    version: int
-    sequence: int
-    algorithm: AlgorithmName
-    iteration: int
-    iterations: int
-    best: RouteSnapshot
-    best_score: float
-    best_duration_min: float
-    current: RouteSnapshot
-    candidate: RouteSnapshot
-    action: str
-    accepted: bool
-    improved_best: bool
-    neighbourhood: int
-    temperature: float
-    destroy_operator: str
-    repair_operator: str
-    evaporation: float
-    pheromone_edges: int
-    expanded: int
-    queued: int
-    found: bool
-    duration_min: float | None
-    message: str
+    status: RunStatus
+    result: RouteSnapshot | None
+    message: str | None
 
 
 class PointMetadata(TypedDict):
@@ -123,6 +118,8 @@ class PointMetadata(TypedDict):
     lon: float
     kind: str
     score: float
+    routing_available: NotRequired[bool]
+    snap_distance_m: NotRequired[float]
 
 
 class GraphStatusPayload(TypedDict):
@@ -171,7 +168,7 @@ class GeometryPayload(TypedDict):
 
 
 class RunCreatedPayload(TypedDict):
-    """Identifier used to subscribe to or stop the new run."""
+    """Identifier used to check, stop, or download the new run."""
 
     id: str
 

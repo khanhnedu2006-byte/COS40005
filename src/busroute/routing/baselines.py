@@ -1,4 +1,4 @@
-"""Baseline để so sánh với PPO: đường ngắn nhất và tham lam theo điểm POI / thời gian."""
+"""Baseline: đường ngắn nhất và tham lam theo điểm POI / thời gian."""
 
 from collections.abc import Hashable, Iterable
 
@@ -27,8 +27,12 @@ def shortest_path_route(
 
 
 def greedy_poi_route(
-    G: nx.Graph, start: Hashable, end: Hashable, poi_nodes: Iterable[Hashable],
-    budget_s: float, weight: str = "travel_time_morning",
+    G: nx.Graph,
+    start: Hashable,
+    end: Hashable,
+    poi_nodes: Iterable[Hashable],
+    budget_s: float,
+    weight: str = "travel_time_morning",
 ) -> list[Hashable]:
     """Greedily visit POIs by score per travel time before reaching the end.
 
