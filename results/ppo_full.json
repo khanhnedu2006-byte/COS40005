@@ -1,30 +1,30 @@
 [
   {
     "policy": "random",
-    "mean_score": 15.8401,
-    "mean_pois": 3.6,
-    "mean_narrow_m": 282.0123306679678,
-    "success_rate": 0.9666666666666667
+    "mean_score": 15.137866666666666,
+    "mean_pois": 3.433333333333333,
+    "mean_narrow_m": 247.98576920682774,
+    "success_rate": 0.9333333333333333
   },
   {
     "policy": "shortest",
-    "mean_score": 14.5246,
-    "mean_pois": 3.3,
+    "mean_score": 11.180233333333335,
+    "mean_pois": 2.533333333333333,
     "mean_narrow_m": 0.0,
     "success_rate": 1.0
   },
   {
     "policy": "greedy",
-    "mean_score": 67.93753333333333,
-    "mean_pois": 15.5,
-    "mean_narrow_m": 0.0,
-    "success_rate": 1.0
+    "mean_score": 113.65893333333334,
+    "mean_pois": 25.866666666666667,
+    "mean_narrow_m": 0.623244567073667,
+    "success_rate": 0.9666666666666667
   },
   {
     "policy": "ppo",
-    "mean_score": 67.51416666666667,
-    "mean_pois": 15.4,
-    "mean_narrow_m": 7.653087835756693,
+    "mean_score": 110.34513333333335,
+    "mean_pois": 25.1,
+    "mean_narrow_m": 15.306175671513387,
     "success_rate": 1.0
   }
 ]

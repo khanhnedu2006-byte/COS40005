@@ -1,8 +1,8 @@
 [
   {
     "policy": "random",
-    "mean_score": 55.6884,
-    "mean_pois": 12.666666666666666,
+    "mean_score": 56.79430000000001,
+    "mean_pois": 12.9,
     "mean_narrow_m": 0.0,
     "success_rate": 1.0
   },
@@ -22,8 +22,8 @@
   },
   {
     "policy": "ppo",
-    "mean_score": 102.77276666666668,
-    "mean_pois": 23.4,
+    "mean_score": 120.00156666666665,
+    "mean_pois": 27.3,
     "mean_narrow_m": 0.0,
     "success_rate": 1.0
   }
