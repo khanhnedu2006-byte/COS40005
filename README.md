@@ -116,6 +116,9 @@ environment and run `python -m Web` from the repository root; installation only
 needs repeating when dependencies change.
 
 No Node.js, frontend build, map account or API key is required.
+
+The separate Vue front-end in `web/front-end/` (mock mode, needs Node.js) is documented in
+[`documentation/web-application.md`](documentation/web-application.md#vue-front-end-webfront-end).
 MapLibre GL JS 5.24.0 is bundled locally; the OpenFreeMap
 basemap, labels and glyphs require internet access and a WebGL-capable browser.
 

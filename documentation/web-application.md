@@ -21,6 +21,40 @@ python scripts/solve_orienteering.py --algorithm dijkstra --start H01 --end H02 
 uv run --extra visualization python scripts/visualize_orienteering.py --algorithm alns --start H01 --end H02 --budget-min 240
 ```
 
+## Vue front-end (`web/front-end/`)
+
+A separate Vue 3 + Vite + Leaflet UI, independent of the MapLibre app in `Web/`. It needs
+Node.js 18+ (tested on 26) and npm. Run from the repository root:
+
+```bash
+cd web/front-end
+npm install
+npm run dev        # http://localhost:5173
+npm run build      # static bundle in web/front-end/dist
+npm run preview    # serve the built bundle
+```
+
+Two modes, selected by `VITE_API_BASE` (copy `.env.example` to `.env` to change it):
+
+- **Mock (default, empty `VITE_API_BASE`)**: plans routes in the browser from
+  `public/data/od_matrix.csv`. No server is needed, but only the 55 known places
+  (50 POIs + 5 hubs) are searchable, and it does **not** use the trained PPO model.
+- **Real**: set `VITE_API_BASE=/` and `VITE_API_TARGET=http://localhost:8000` so the dev
+  server proxies `/api` to a back-end. The UI calls `GET /api/geocode` and `POST /api/plan`
+  (see `web/front-end/docs/API_CONTRACT.md`).
+
+> **Back-end gap:** `python -m Web` does not serve `/api/geocode` or `/api/plan`; it
+> exposes `/api/bootstrap` and `/api/runs` (see below). Real mode will not work against
+> it until an adapter implementing the front-end contract is added, so use mock mode for now.
+
+To refresh the static data in `public/data/` from the team repo:
+
+```bash
+python web/front-end/tools/export_static_data.py /path/to/COS40005
+```
+
+Never put TomTom or Goong keys in the front-end; they belong in the back-end `.env`.
+
 ## Road search
 
 Choose Dijkstra, ALNS, VNS, ACO, or reduced-graph PPO with distinct configured
