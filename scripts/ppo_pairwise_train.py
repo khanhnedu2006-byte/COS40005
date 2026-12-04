@@ -53,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--budget-min", type=float, default=PAIR_BUDGET_S / 60, help="Ngân sách (phút).")
     ap.add_argument("--max-steps", type=int, default=PAIR_MAX_STEPS, help="Số step tối đa (256-512).")
     ap.add_argument("--workers", type=int, default=1, help="Số tiến trình CPU song song.")
-    ap.add_argument("--device", default="auto", help="auto|cpu|cuda cho pha cập nhật (workers>1 => cpu).")
+    ap.add_argument("--device", default="auto", help="auto|cpu|cuda cho pha cập nhật (fork + workers>1 => cpu).")
     ap.add_argument("--include-hubs", action="store_true", help="Tính cả hub khi tạo danh sách cặp.")
     ap.add_argument("--init-checkpoint", default=None, help="Khởi động ấm từ checkpoint .zip.")
     ap.add_argument("--save-checkpoints", default=None, help="Thư mục lưu checkpoint từng cặp (mặc định: không lưu).")
@@ -128,10 +128,15 @@ def _run_job(job: tuple[str, str, str]) -> dict[str, Any]:
     return res
 
 
-def _init_worker() -> None:
+def _init_worker(cfg: dict[str, Any] | None = None, load_graph: bool = False) -> None:
+    global _GRAPH
     import torch
 
     torch.set_num_threads(1)
+    if cfg is not None:
+        _CFG.update(cfg)
+    if load_graph and _GRAPH is None:
+        _GRAPH = GraphData.load()
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -145,7 +150,9 @@ def main(argv: list[str] | None = None) -> None:
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     _GRAPH = GraphData.load()
-    device = resolve_device(args.device if args.workers == 1 else "cpu")
+    start_method = "fork" if "fork" in mp.get_all_start_methods() else "spawn"
+    use_cpu_only = args.workers > 1 and start_method == "fork"
+    device = resolve_device("cpu" if use_cpu_only else args.device)
     _CFG.update(
         episodes=args.episodes,
         episodes_per_update=args.episodes_per_update,
@@ -210,8 +217,13 @@ def main(argv: list[str] | None = None) -> None:
             for i, job in enumerate(jobs, 1):
                 report(i, _run_job(job))
         else:
-            ctx = mp.get_context("fork")  # GraphData dùng chung qua copy-on-write
-            with ctx.Pool(args.workers, initializer=_init_worker) as pool:
+            ctx = mp.get_context(start_method)
+            if start_method == "spawn":
+                _GRAPH = None  # mỗi worker tự nạp trên Windows, giải phóng bản sao ở tiến trình cha
+                initargs: tuple[Any, ...] = (dict(_CFG), True)
+            else:
+                initargs = ()
+            with ctx.Pool(args.workers, initializer=_init_worker, initargs=initargs) as pool:
                 for i, row in enumerate(pool.imap_unordered(_run_job, jobs), 1):
                     report(i, row)
 
