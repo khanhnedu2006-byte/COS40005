@@ -979,7 +979,7 @@ def solve_with_trained_ppo(
     *,
     data: Any,
     checkpoint: str | Path | None = None,
-    num_rollouts: int = 4,
+    num_rollouts: int = 1,
 ) -> dict[str, Any]:
     """Backend: giải một yêu cầu bằng MỘT model đã train (mặc định ``ppo_training.safetensors``).
 
