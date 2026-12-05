@@ -193,6 +193,11 @@
       return `Pairwise dataset (${slot}): ${row.n_success ?? 0}/${row.n_episodes ?? 0} episodes reached destination.`;
     }
     const direct = typeof row.direct_min === "number" ? `${row.direct_min.toFixed(1)} min` : "—";
+    if (typeof row.greedy_score === "number") {
+      const gMin = typeof row.greedy_min === "number" ? row.greedy_min.toFixed(1) : "—";
+      const reached = row.greedy_success ? (row.greedy_forced_steps ? "reached B (forced steps)" : "reached B") : "did not reach B";
+      return `Pairwise dataset (${slot}): direct ${direct} · trained policy: score ${row.greedy_score.toFixed(1)}, ${row.greedy_n_pois ?? 0} POIs, ${gMin} min, ${reached}.`;
+    }
     const minM = typeof row.min_min === "number" ? row.min_min.toFixed(1) : "—";
     const maxM = typeof row.max_min === "number" ? row.max_min.toFixed(1) : "—";
     const meanM = typeof row.mean_min === "number" ? row.mean_min.toFixed(1) : "—";

@@ -1405,6 +1405,9 @@ def train_pairs_gpu(
                     "slot": slot_of(minutes_l[m]),
                     "episodes": str(done_eps),
                     "budget_min": f"{budget_s / 60.0:.2f}",
+                    "seed": str(base_seed),
+                    # Đồ thị đã dùng để train: web phải suy luận trên CÙNG đồ thị này.
+                    "dataset": "final" if gpu_graph.has_levels else "stage1_reduced",
                 },
             )
 
@@ -1516,7 +1519,32 @@ def lookup_pairwise_stats(
         "mean_score": row.get("mean_score"),
         "n_success": row.get("n_success"),
         "n_episodes": row.get("n_episodes"),
+        "greedy_success": row.get("greedy_success"),
+        "greedy_score": row.get("greedy_score"),
+        "greedy_min": row.get("greedy_min"),
+        "greedy_n_pois": row.get("greedy_n_pois"),
+        "greedy_forced_steps": row.get("greedy_forced_steps"),
+        "best_score": row.get("best_score"),
     }
+
+
+_FINAL_GRAPH: GraphData | None = None
+
+
+def final_graph() -> GraphData:
+    """Đồ thị data/final dùng chung (nạp một lần) cho suy luận pairwise trên web."""
+    global _FINAL_GRAPH
+    if _FINAL_GRAPH is None:
+        _FINAL_GRAPH = GraphData.load()
+    return _FINAL_GRAPH
+
+
+def checkpoint_dataset(path: str | Path) -> str:
+    """Đọc tên đồ thị đã train từ metadata ``.safetensors`` (file cũ không có -> stage1_reduced)."""
+    from safetensors import safe_open
+
+    with safe_open(str(path), framework="pt", device="cpu") as fh:
+        return (fh.metadata() or {}).get("dataset", "stage1_reduced")
 
 
 class PairwisePPOSolver:
@@ -1564,12 +1592,23 @@ class PairwisePPOSolver:
         data: Any,
     ) -> dict[str, Any]:
         """Resolve a pre-generated ``.safetensors`` Pairwise PPO checkpoint and route."""
-        from busroute.routing.edge_metaheuristics import StreetBaseSolver
+        from busroute.routing.edge_metaheuristics import StreetBaseSolver, StreetContext
         from busroute.routing.road_graph import NoRoadRouteError
 
         request.check_cancelled()
-        base_parser = StreetPPOSolver(self.cache_dir / "_placeholder.safetensors")
-        context = StreetBaseSolver.parse_data(base_parser, data, request)
+        slot0, std0, budget0, cands0 = self._resolve_checkpoint_paths(
+            request.start, request.end, request.start_minute, float(request.budget_min)
+        )
+        found = next((p for p in cands0 if p.is_file()), None)
+        if (found is None and self.allow_train) or (
+            found is not None and checkpoint_dataset(found) == "final"
+        ):
+            # Model train trên data/final -> suy luận trên đúng đồ thị đó (không vẽ đường cong
+            # stage1 vì số hiệu nút khác nhau).
+            context = StreetContext(graph=final_graph(), orig_coords=None, edge_geometries=None)
+        else:
+            base_parser = StreetPPOSolver(self.cache_dir / "_placeholder.safetensors")
+            context = StreetBaseSolver.parse_data(base_parser, data, request)
         graph = context.graph
 
         budget_s = float(request.budget_min) * 60.0
@@ -1592,7 +1631,12 @@ class PairwisePPOSolver:
                 request.start, request.end, request.start_minute, jsonl_path=self.jsonl_path
             )
             stats_note = ""
-            if row and row.get("status") == "ok":
+            if row and row.get("greedy_score") is not None:
+                stats_note = (
+                    f" Precomputed dataset ({slot}): greedy score {row['greedy_score']:.1f} "
+                    f"({row.get('greedy_n_pois', 0)} POIs, {row['greedy_min']:.1f} min)."
+                )
+            elif row and row.get("status") == "ok":
                 stats_note = (
                     f" Precomputed dataset ({slot}): direct {row['direct_min']:.1f} min, "
                     f"min–max {row['min_min']:.1f}–{row['max_min']:.1f} min, "
