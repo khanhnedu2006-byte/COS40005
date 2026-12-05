@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import evaluate_algorithms as eval_cli  # noqa: E402
+from busroute.routing.ppo_pairwise_gpu import WEB_PPO_ROLLOUTS
 from busroute.graph.ab_estimator import PARAMS_FILE  # noqa: E402
 from busroute.routing import benchmark as benchmark_mod  # noqa: E402
 from busroute.routing.benchmark import compare_algorithms, parse_modes  # noqa: E402
@@ -131,7 +132,7 @@ def test_compare_algorithms_all_five_with_ppo_checkpoint(
         checkpoint=synthetic_road_env["checkpoint"],
         iterations=10,
         seed=7,
-        ppo_rollouts=1,  # find_route dùng 1 rollout tất định; so khớp cần cùng cấu hình.
+        ppo_rollouts=WEB_PPO_ROLLOUTS,  # find_route (web) dùng cùng số lượt; so khớp cần cùng cấu hình.
         nodes_path=synthetic_road_env["nodes_path"],
         edges_path=synthetic_road_env["edges_path"],
         widths_path=synthetic_road_env["widths_path"],

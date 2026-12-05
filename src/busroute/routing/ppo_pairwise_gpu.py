@@ -955,6 +955,9 @@ def _clip_grad_norm_per_model(
             p.grad.mul_(scale.view(view))
 
 
+# Số lượt chạy model mỗi yêu cầu trên web: lượt 1 greedy, 15 lượt lấy mẫu, giữ tuyến tốt nhất.
+WEB_PPO_ROLLOUTS = 16
+
 _FINAL_GRAPH: GraphData | None = None
 
 
@@ -979,9 +982,12 @@ def solve_with_trained_ppo(
     *,
     data: Any,
     checkpoint: str | Path | None = None,
-    num_rollouts: int = 1,
+    num_rollouts: int = WEB_PPO_ROLLOUTS,
 ) -> dict[str, Any]:
     """Backend: giải một yêu cầu bằng MỘT model đã train (mặc định ``ppo_training.safetensors``).
+
+    Chạy ``num_rollouts`` lượt (lượt đầu greedy, các lượt sau lấy mẫu theo xác suất của model)
+    và trả tuyến có tổng reward cao nhất.
 
     Model train trên data/final thì suy luận trên data/final (cùng đồ thị lúc train).
     """

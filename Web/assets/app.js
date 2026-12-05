@@ -166,7 +166,7 @@
     $("checkpoint").disabled = !policy;
     $("checkpoint").required = policy;
     const objectives = {
-      ppo: "Follow the trained PPO model (checkpoints/ppo_training.safetensors) edge-by-edge on the data/final road graph.",
+      ppo: "Trained PPO model (checkpoints/ppo_training.safetensors): 16 rollouts (1 greedy + 15 sampled), best route kept.",
       dijkstra: "Compare road connections by estimated travel time across traffic slots.",
     };
     $("algorithm-objective").textContent = objectives[algorithm]
