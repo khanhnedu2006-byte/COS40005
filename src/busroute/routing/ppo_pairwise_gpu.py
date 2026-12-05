@@ -59,7 +59,7 @@ SLOT_REP_TIME: dict[str, str] = {
 }
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 PAIRWISE_CACHE_DIR = _REPO_ROOT / "checkpoints" / "pairwise"
-PAIRWISE_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise.jsonl"
+PAIRWISE_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise_v2.jsonl"
 PAIRWISE_CKPTS_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise_ckpts.jsonl"
 _PAIRWISE_INDEX_CACHE: dict[str, tuple[int, int, dict[tuple[str, str, str], dict[str, Any]]]] = {}
 

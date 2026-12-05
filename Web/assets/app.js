@@ -167,7 +167,7 @@
     $("checkpoint").required = policy;
     const objectives = {
       ppo: "Follow a saved PPO policy edge-by-edge on the reduced road graph (with road width awareness).",
-      ppo_pairwise: "Use pre-generated pairwise PPO checkpoints from checkpoints/pairwise/ (CPU-only, no on-demand GPU training) with stats from results/ppo_pairwise.jsonl.",
+      ppo_pairwise: "Use pre-generated pairwise PPO checkpoints from checkpoints/pairwise/ (CPU-only, no on-demand GPU training) with stats from results/ppo_pairwise_v2.jsonl.",
       dijkstra: "Compare road connections by estimated travel time across traffic slots.",
     };
     $("algorithm-objective").textContent = objectives[algorithm]
@@ -183,7 +183,7 @@
    */
   function formatPairwiseRow(slot, row) {
     if (!row) {
-      return `Pairwise dataset (${slot}): no precomputed row for this pair in results/ppo_pairwise.jsonl.`;
+      return `Pairwise dataset (${slot}): no precomputed row for this pair in results/ppo_pairwise_v2.jsonl.`;
     }
     if (row.status === "infeasible") {
       const direct = typeof row.direct_min === "number" ? `${row.direct_min.toFixed(1)} min direct` : "unreachable";
