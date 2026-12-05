@@ -1,21 +1,13 @@
-"""100%-GPU vectorized pairwise PPO trainer for BusRouteEnv.
+"""Môi trường, policy và optimizer PPO chạy song song trên GPU (dùng cho ``ppo_gpu_train``).
 
-Trains ``M`` independent ``(origin, destination, departure_time)`` specialists
-simultaneously on GPU by keeping the entire reduced road graph (~60 MB) and all
-``M * episodes_per_update`` parallel environments in GPU tensors and running
-batched ``StreetEdgePolicy`` networks via strided batched GEMM (``torch.bmm``).
-
-Leaves the existing CPU ``BusRouteEnv`` / ``train_pair`` untouched while matching
-its observations, action masks, time-slot transitions, rewards, GAE, and PPO-clip
-updates.
+Toàn bộ đồ thị và ``B`` chuyến chạy song song nằm trong tensor GPU; ``BatchedBusRouteEnv``
+cho kết quả y hệt ``BusRouteEnv`` (CPU) từng bước (có test so sánh).
 """
 
 from __future__ import annotations
 
-import json
 import math
-import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -26,42 +18,22 @@ from torch import nn
 
 from busroute.graph.ab_estimator import SLOTS
 from busroute.routing.ppo_env import (
-    MINS_TO_SLOT_CHANGE,
-    NEXT_SLOT,
     DEFAULT_LEVEL_REWARD_PER_KM,
     DEFAULT_WIDTH_M,
-    SIZE_LEVELS,
     EDGE_FEATURES,
     GLOBAL_FEATURES,
     MAX_WIDTH_NORM_M,
+    MINS_TO_SLOT_CHANGE,
     NARROW_WIDTH_M,
+    NEXT_SLOT,
+    SIZE_LEVELS,
     GraphData,
 )
-from busroute.routing.ppo_train import (
-    PAIR_BUDGET_S,
-    PAIR_EPISODES,
-    PAIR_MAX_STEPS,
-    StreetPPOSolver,
-    pair_direct_minutes,
-    pair_feasible,
-    pair_seed,
-    resolve_device,
-)
-from busroute.utils.timeslots import slot_of, to_minutes
+from busroute.routing.ppo_train import PAIR_MAX_STEPS, StreetPPOSolver
+from busroute.utils.timeslots import slot_of
 
 SLOT_TO_IDX: dict[str, int] = {s: i for i, s in enumerate(SLOTS)}
-SLOT_REP_TIME: dict[str, str] = {
-    "morning": "08:00",
-    "ban_noon": "11:15",
-    "afternoon": "14:30",
-    "ban_evening": "17:45",
-    "night": "20:30",
-}
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-PAIRWISE_CACHE_DIR = _REPO_ROOT / "checkpoints" / "pairwise"
-PAIRWISE_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise_v2.jsonl"
-PAIRWISE_CKPTS_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise_ckpts.jsonl"
-_PAIRWISE_INDEX_CACHE: dict[str, tuple[int, int, dict[tuple[str, str, str], dict[str, Any]]]] = {}
 
 
 class GPUGraphData:
@@ -495,6 +467,8 @@ class BatchedBusRouteEnv:
             ],
             dim=-1,
         )  # [B, 8]
+        # 5 cờ one-hot khung giờ hiện tại (khớp BusRouteEnv).
+        glob = torch.cat([glob, F.one_hot(slot, num_classes=g.n_slots).to(torch.float32)], dim=-1)
 
         obs = torch.cat([feat.reshape(self.B, self.K * EDGE_FEATURES), glob], dim=-1)
 
@@ -981,553 +955,6 @@ def _clip_grad_norm_per_model(
             p.grad.mul_(scale.view(view))
 
 
-@torch.no_grad()
-def greedy_rollout_gpu(
-    policy: BatchedStreetEdgePolicy,
-    env: BatchedBusRouteEnv,
-    M: int,
-    E_max: int,
-    sn_exp: torch.Tensor,
-    en_exp: torch.Tensor,
-    tc_exp: torch.Tensor,
-    mn_exp: torch.Tensor,
-    bud_exp: torch.Tensor,
-    max_steps: int,
-) -> dict[str, Any]:
-    """Chạy 1 episode greedy (argmax có mask) cho mỗi job; trả kết quả và chuỗi nút đã đi."""
-    obs_flat, mask_flat = env.reset(sn_exp, en_exp, tc_exp, mn_exp, bud_exp)
-    obs = obs_flat.reshape(M, E_max, -1)
-    mask = mask_flat.reshape(M, E_max, -1)
-    alive = torch.zeros((M, E_max), dtype=torch.bool, device=env.dev)
-    alive[:, 0] = True
-    success = torch.zeros(M, dtype=torch.bool, device=env.dev)
-    path = [env.cur.reshape(M, E_max)[:, 0].clone()]
-    for _ in range(max_steps):
-        logits = policy.forward_actor(obs)
-        logits = logits.masked_fill(~mask, torch.finfo(logits.dtype).min)
-        act = logits.argmax(dim=-1)
-        nobs, nmask, _, term, trunc, succ = env.step(act.reshape(-1), alive.reshape(-1))
-        success |= succ.reshape(M, E_max)[:, 0]
-        path.append(env.cur.reshape(M, E_max)[:, 0].clone())
-        alive = alive & ~(term | trunc).reshape(M, E_max)
-        obs, mask = nobs.reshape(M, E_max, -1), nmask.reshape(M, E_max, -1)
-        if not alive.any():
-            break
-    col0 = torch.arange(M, device=env.dev) * E_max
-    path_np = torch.stack(path, dim=1).cpu().numpy()  # [M, T+1]
-    graph = env.g.graph
-    pois: list[list[str]] = []
-    paths: list[list[int]] = []
-    for m in range(M):
-        # Cắt đoạn đứng yên sau khi episode kết thúc (env đóng băng nút cuối).
-        nodes = path_np[m].tolist()
-        last = len(nodes)
-        while last > 1 and nodes[last - 1] == nodes[last - 2]:
-            last -= 1
-        nodes = nodes[:last]
-        seen: list[str] = []
-        for node in nodes:
-            for p_idx in graph.pois_at.get(int(node), ()):
-                pid = graph.poi_ids[p_idx]
-                if pid not in seen:
-                    seen.append(pid)
-        pois.append(seen)
-        paths.append(nodes)
-    return {
-        "success": success.cpu().numpy(),
-        "score": env.score[col0].cpu().numpy(),
-        "elapsed_min": (env.elapsed[col0] / 60.0).cpu().numpy(),
-        "forced_steps": env.forced_steps[col0].cpu().numpy(),
-        "pois": pois,
-        "path": paths,
-    }
-
-
-def train_pairs_gpu(
-    gpu_graph: GPUGraphData,
-    jobs: Sequence[tuple[str, str, str]],
-    *,
-    episodes: int = PAIR_EPISODES,
-    episodes_per_update: int = 16,
-    budget_s: float = PAIR_BUDGET_S,
-    max_steps: int = PAIR_MAX_STEPS,
-    update_passes: int = 6,
-    batch_size: int = 256,
-    learning_rate: float = 3e-4,
-    gamma: float = 0.995,
-    gae_lambda: float = 0.95,
-    clip_range: float = 0.2,
-    clip_range_vf: float = 0.2,
-    ent_coef: float = 0.02,
-    min_ent_coef: float = 0.008,
-    vf_coef: float = 0.5,
-    max_grad_norm: float = 0.5,
-    target_kl: float | None = 0.03,
-    hidden: int = 128,
-    base_seed: int = 0,
-    init_checkpoint: str | Path | None = None,
-    save_checkpoints_dir: str | Path | None = None,
-    save_checkpoint_paths: Sequence[Path] | None = None,
-    save_times: bool = False,
-    save_routes: bool = False,
-    cancelled: Callable[[], bool] | None = None,
-) -> list[dict[str, Any]]:
-    """Train ``M = len(jobs)`` independent pairwise PPO specialists in parallel on GPU.
-
-    Sau khi train xong, mỗi job được ĐÁNH GIÁ bằng 1 episode greedy (luôn chọn hành động có
-    xác suất cao nhất, môi trường tất định) -> ``greedy_*`` là kết quả chính của model.
-    ``best_*`` là episode tốt nhất (theo điểm POI) gặp trong lúc train; ``min/max/mean_min``
-    giữ lại để tương thích, đó là thống kê các episode lúc train (có cả lúc còn ngẫu nhiên).
-    """
-    M = len(jobs)
-    if M == 0:
-        return []
-    t_batch_start = time.perf_counter()
-    dev = gpu_graph.device
-    graph = gpu_graph.graph
-
-    start_nodes_l: list[int] = []
-    end_nodes_l: list[int] = []
-    target_cols_l: list[int] = []
-    minutes_l: list[int] = []
-    seeds_l: list[int] = []
-    for start_id, end_id, hhmm in jobs:
-        sn = graph.point_by_id[start_id][0]
-        en = graph.point_by_id[end_id][0]
-        minute = to_minutes(hhmm)
-        start_nodes_l.append(sn)
-        end_nodes_l.append(en)
-        target_cols_l.append(gpu_graph.target_node_to_col[en])
-        minutes_l.append(minute)
-        seeds_l.append(pair_seed(base_seed, start_id, end_id, minute))
-
-    policy = BatchedStreetEdgePolicy(
-        M,
-        gpu_graph.K,
-        edge_features=EDGE_FEATURES,
-        global_features=GLOBAL_FEATURES,
-        hidden_dim=hidden,
-        seeds=seeds_l,
-    ).to(dev)
-    if init_checkpoint is not None:
-        init_model = load_street_checkpoint(init_checkpoint, device="cpu")
-        policy.load_from_sb3(init_model.policy)
-
-    actor_params = policy.actor_parameters()
-    critic_params = policy.critic_parameters()
-    optimizer = MaskedBatchedAdam(list(policy.parameters()), M, lr=learning_rate, eps=1e-5)
-
-    E_max = min(episodes_per_update, episodes)
-    env = BatchedBusRouteEnv(
-        gpu_graph,
-        M * E_max,
-        max_episode_steps=max_steps,
-        revisit_penalty=0.05,
-        u_turn_penalty=0.15,
-        gamma=gamma,
-    )
-
-    # Pre-allocate rollout buffers [max_steps, M, E_max, ...].
-    obs_dim = env.obs_dim
-    K = gpu_graph.K
-    obs_buf = torch.empty((max_steps, M, E_max, obs_dim), dtype=torch.float32, device=dev)
-    act_buf = torch.empty((max_steps, M, E_max), dtype=torch.long, device=dev)
-    mask_buf = torch.empty((max_steps, M, E_max, K), dtype=torch.bool, device=dev)
-    logp_buf = torch.empty((max_steps, M, E_max), dtype=torch.float32, device=dev)
-    val_buf = torch.empty((max_steps, M, E_max), dtype=torch.float32, device=dev)
-    rew_buf = torch.empty((max_steps, M, E_max), dtype=torch.float32, device=dev)
-    alive_buf = torch.empty((max_steps, M, E_max), dtype=torch.bool, device=dev)
-
-    # Per-job episode stats accumulators on CPU (appended once per update).
-    travel_per_job: list[list[float]] = [[] for _ in range(M)]
-    scores_per_job: list[list[float]] = [[] for _ in range(M)]
-    best_per_job: list[tuple[float, float] | None] = [None for _ in range(M)]
-    forced_eps_per_job = [0 for _ in range(M)]
-
-    sn_base = torch.as_tensor(start_nodes_l, dtype=torch.long, device=dev)
-    en_base = torch.as_tensor(end_nodes_l, dtype=torch.long, device=dev)
-    tc_base = torch.as_tensor(target_cols_l, dtype=torch.long, device=dev)
-    mn_base = torch.as_tensor(minutes_l, dtype=torch.long, device=dev)
-    bud_base = torch.full((M,), float(budget_s), dtype=torch.float32, device=dev)
-
-    sn_exp = sn_base.repeat_interleave(E_max)
-    en_exp = en_base.repeat_interleave(E_max)
-    tc_exp = tc_base.repeat_interleave(E_max)
-    mn_exp = mn_base.repeat_interleave(E_max)
-    bud_exp = bud_base.repeat_interleave(E_max)
-
-    n_updates = math.ceil(episodes / episodes_per_update)
-    ent_floor = min(float(min_ent_coef), float(ent_coef))
-    done_eps = 0
-
-    for u in range(n_updates):
-        if cancelled is not None and cancelled():
-            raise InterruptedError("Pairwise PPO training cancelled")
-        progress = u / max(n_updates, 1)
-        optimizer.lr = learning_rate * (1.0 - 0.9 * progress)
-        ent_now = ent_coef + (ent_floor - ent_coef) * progress
-        cur_E = min(episodes_per_update, episodes - done_eps)
-
-        # ---- Phase 1: Vectorized GPU rollout ----
-        obs_flat, mask_flat = env.reset(sn_exp, en_exp, tc_exp, mn_exp, bud_exp)
-        obs = obs_flat.reshape(M, E_max, obs_dim)
-        mask = mask_flat.reshape(M, E_max, K)
-
-        alive = torch.zeros((M, E_max), dtype=torch.bool, device=dev)
-        alive[:, :cur_E] = True
-        last_val = torch.zeros((M, E_max), dtype=torch.float32, device=dev)
-        ep_success = torch.zeros((M, E_max), dtype=torch.bool, device=dev)
-        ep_elapsed_min = torch.zeros((M, E_max), dtype=torch.float32, device=dev)
-        ep_score = torch.zeros((M, E_max), dtype=torch.float32, device=dev)
-        ep_forced = torch.zeros((M, E_max), dtype=torch.long, device=dev)
-
-        steps_used = max_steps
-        for t in range(max_steps):
-            alive_buf[t] = alive
-            obs_buf[t] = obs
-            mask_buf[t] = mask
-
-            act, logp, val = policy.act_and_value(obs, mask)
-            act_buf[t] = act
-            logp_buf[t] = logp
-            val_buf[t] = val
-
-            next_obs_f, next_mask_f, rew_f, term_f, trunc_f, succ_f = env.step(
-                act.reshape(-1), alive.reshape(-1)
-            )
-            rew = rew_f.reshape(M, E_max)
-            term = term_f.reshape(M, E_max)
-            trunc = trunc_f.reshape(M, E_max)
-            succ = succ_f.reshape(M, E_max)
-            rew_buf[t] = rew
-
-            finished_now = term | trunc
-            if finished_now.any():
-                cur_elapsed_min = (env.elapsed / 60.0).reshape(M, E_max)
-                cur_score = env.score.reshape(M, E_max)
-                ep_success |= succ
-                ep_elapsed_min = torch.where(finished_now, cur_elapsed_min, ep_elapsed_min)
-                ep_score = torch.where(finished_now, cur_score, ep_score)
-                ep_forced = torch.where(
-                    finished_now, env.forced_steps.reshape(M, E_max), ep_forced
-                )
-
-            next_obs = next_obs_f.reshape(M, E_max, obs_dim)
-            next_mask = next_mask_f.reshape(M, E_max, K)
-            if trunc.any():
-                with torch.no_grad():
-                    boot_v = policy.forward_critic(next_obs)
-                last_val = torch.where(trunc, boot_v, last_val)
-
-            alive = alive & (~finished_now)
-            obs, mask = next_obs, next_mask
-            if (t & 7) == 7 or t == max_steps - 1:
-                if not alive.any():
-                    steps_used = t + 1
-                    break
-
-        done_eps += cur_E
-
-        # Record episode outcomes once per update (tiny M x cur_E copy to CPU).
-        succ_cpu = ep_success[:, :cur_E].cpu().numpy()
-        elap_cpu = ep_elapsed_min[:, :cur_E].cpu().numpy()
-        score_cpu = ep_score[:, :cur_E].cpu().numpy()
-        forced_cpu = ep_forced[:, :cur_E].cpu().numpy()
-        for m in range(M):
-            scores_per_job[m].extend(score_cpu[m].tolist())
-            forced_eps_per_job[m] += int((forced_cpu[m] > 0).sum())
-            for e in range(cur_E):
-                if succ_cpu[m, e]:
-                    travel_per_job[m].append(float(elap_cpu[m, e]))
-                    best = best_per_job[m]
-                    if best is None or float(score_cpu[m, e]) > best[0]:
-                        best_per_job[m] = (float(score_cpu[m, e]), float(elap_cpu[m, e]))
-
-        # ---- Phase 2: Vectorized per-episode GAE on GPU ----
-        T = steps_used
-        adv_t = torch.zeros((T, M, E_max), dtype=torch.float32, device=dev)
-        next_value = last_val.clone()
-        next_adv = torch.zeros((M, E_max), dtype=torch.float32, device=dev)
-        for t in range(T - 1, -1, -1):
-            a_t = alive_buf[t]
-            v_t = val_buf[t]
-            delta = rew_buf[t] + gamma * next_value - v_t
-            cur_adv = delta + gamma * gae_lambda * next_adv
-            adv_t[t] = torch.where(a_t, cur_adv, torch.zeros_like(cur_adv))
-            next_adv = torch.where(a_t, cur_adv, next_adv)
-            next_value = torch.where(a_t, v_t, next_value)
-        ret_t = adv_t + val_buf[:T]
-
-        # ---- Phase 3: Compact per-job batches & PPO-clip update on GPU ----
-        # Reshape [T, M, E] -> [M, T*E] and pack valid steps to the left per job.
-        N_tot = T * E_max
-        valid_flat = alive_buf[:T].permute(1, 0, 2).reshape(M, N_tot)  # [M, N_tot]
-        counts = valid_flat.sum(dim=1)  # [M]
-        L_max = int(counts.max().item())
-        if L_max == 0:
-            continue
-
-        # Sort valid steps to the front per job via argsort on valid_flat (descending).
-        order = torch.argsort(valid_flat.to(torch.int8), dim=1, descending=True)[:, :L_max]
-        step_valid = torch.arange(L_max, device=dev).unsqueeze(0) < counts.unsqueeze(1)  # [M, L_max]
-        step_valid_f = step_valid.to(torch.float32)
-
-        def _pack(buf: torch.Tensor) -> torch.Tensor:
-            # buf: [T, M, E, ...] -> [M, L_max, ...]
-            rest = buf.shape[3:]
-            flat = buf[:T].permute(1, 0, 2, *range(3, buf.ndim)).reshape(M, N_tot, *rest)
-            idx = order
-            for _ in rest:
-                idx = idx.unsqueeze(-1)
-            return flat.gather(1, idx.expand(M, L_max, *rest))
-
-        b_obs = _pack(obs_buf)
-        b_act = _pack(act_buf)
-        b_mask = _pack(mask_buf)
-        b_old_logp = _pack(logp_buf)
-        b_old_val = _pack(val_buf)
-        b_adv = _pack(adv_t)
-        b_ret = _pack(ret_t)
-
-        # Per-job advantage normalization and return-std critic scaling (exact match to update_policy).
-        denom_cnt = counts.to(torch.float32).clamp(min=1.0).unsqueeze(1)
-        adv_mean = (b_adv * step_valid_f).sum(dim=1, keepdim=True) / denom_cnt
-        adv_var = (((b_adv - adv_mean) * step_valid_f) ** 2).sum(dim=1, keepdim=True) / (
-            (counts.to(torch.float32) - 1.0).clamp(min=1.0).unsqueeze(1)
-        )
-        b_adv = ((b_adv - adv_mean) / (adv_var.sqrt() + 1e-8)) * step_valid_f
-
-        ret_mean = (b_ret * step_valid_f).sum(dim=1, keepdim=True) / denom_cnt
-        ret_var = (((b_ret - ret_mean) * step_valid_f) ** 2).sum(dim=1, keepdim=True) / (
-            (counts.to(torch.float32) - 1.0).clamp(min=1.0).unsqueeze(1)
-        )
-        ret_scale = ret_var.sqrt().squeeze(1).clamp(min=1.0)  # [M]
-
-        job_active = counts > 0  # [M] bool (tracks per-job target_kl early stopping)
-
-        for _ in range(update_passes):
-            if not job_active.any():
-                break
-            # Generate independent per-job random permutation over [0..counts[m]-1], padding at tail.
-            rand_keys = torch.rand((M, L_max), device=dev)
-            rand_keys = rand_keys.masked_fill(~step_valid, 2.0)
-            perm = torch.argsort(rand_keys, dim=1)
-
-            for start_i in range(0, L_max, batch_size):
-                if not job_active.any():
-                    break
-                mb_idx = perm[:, start_i : start_i + batch_size]  # [M, mb]
-                mb_len = mb_idx.shape[1]
-                mb_valid = (
-                    torch.arange(start_i, start_i + mb_len, device=dev).unsqueeze(0)
-                    < counts.unsqueeze(1)
-                )  # [M, mb]
-                mb_has_data = mb_valid.any(dim=1) & job_active  # [M]
-                if not mb_has_data.any():
-                    break
-
-                mb_obs = b_obs.gather(1, mb_idx.unsqueeze(-1).expand(M, mb_len, obs_dim))
-                mb_act = b_act.gather(1, mb_idx)
-                mb_mask = b_mask.gather(1, mb_idx.unsqueeze(-1).expand(M, mb_len, K))
-                mb_old_logp = b_old_logp.gather(1, mb_idx)
-                mb_old_val = b_old_val.gather(1, mb_idx)
-                mb_adv = b_adv.gather(1, mb_idx)
-                mb_ret = b_ret.gather(1, mb_idx)
-
-                v_pred, logp, entropy = policy.evaluate_actions(mb_obs, mb_act, mb_mask)
-                log_ratio = logp - mb_old_logp
-                ratio = torch.exp(log_ratio)
-                surr1 = mb_adv * ratio
-                surr2 = mb_adv * torch.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
-                mb_vf = mb_valid.to(torch.float32)
-                mb_cnt = mb_vf.sum(dim=1).clamp(min=1.0)  # [M]
-
-                policy_loss_m = -(torch.min(surr1, surr2) * mb_vf).sum(dim=1) / mb_cnt
-
-                rs = ret_scale.unsqueeze(1)
-                v_clipped = mb_old_val + torch.clamp(
-                    v_pred - mb_old_val, -clip_range_vf * rs, clip_range_vf * rs
-                )
-                vf_unclipped = (v_pred - mb_ret) ** 2
-                vf_clipped = (v_clipped - mb_ret) ** 2
-                value_loss_m = (
-                    0.5 * (torch.max(vf_unclipped, vf_clipped) * mb_vf).sum(dim=1) / mb_cnt
-                ) / (ret_scale ** 2)
-
-                ent_m = (entropy * mb_vf).sum(dim=1) / mb_cnt
-                loss_m = (policy_loss_m + vf_coef * value_loss_m - ent_coef_val(ent_now) * ent_m)
-                total_loss = (loss_m * mb_has_data.to(torch.float32)).sum()
-
-                for p in policy.parameters():
-                    p.grad = None
-                total_loss.backward()
-                _clip_grad_norm_per_model(actor_params, M, max_grad_norm)
-                _clip_grad_norm_per_model(critic_params, M, max_grad_norm)
-                optimizer.step(mb_has_data)
-
-                if target_kl is not None:
-                    with torch.no_grad():
-                        kl_m = (((ratio - 1.0) - log_ratio) * mb_vf).sum(dim=1) / mb_cnt
-                        job_active = job_active & (~(mb_has_data & (kl_m > 1.5 * target_kl)))
-
-    # ---- Đánh giá greedy: 1 episode tất định cho mỗi job bằng policy đã train ----
-    greedy = greedy_rollout_gpu(policy, env, M, E_max, sn_exp, en_exp, tc_exp, mn_exp, bud_exp, max_steps)
-
-    elapsed_batch = time.perf_counter() - t_batch_start
-    elapsed_per_job = elapsed_batch / M
-
-    # Optional checkpoint export in pure .safetensors format (zero pickle / zero zip).
-    if save_checkpoints_dir is not None or save_checkpoint_paths is not None:
-        for m, (start_id, end_id, hhmm) in enumerate(jobs):
-            if save_checkpoint_paths is not None:
-                target_path = Path(save_checkpoint_paths[m])
-            else:
-                assert save_checkpoints_dir is not None
-                target_path = (
-                    Path(save_checkpoints_dir)
-                    / (
-                        f"{start_id}_{end_id}_{hhmm.replace(':', '')}"
-                        + (f"_s{base_seed}" if base_seed else "")
-                        + ".safetensors"
-                    )
-                )
-            save_street_policy_safetensors(
-                policy.slot_state_dict(m),
-                target_path,
-                num_edges=gpu_graph.K,
-                edge_features=EDGE_FEATURES,
-                global_features=GLOBAL_FEATURES,
-                hidden_dim=hidden,
-                extra_metadata={
-                    "start": start_id,
-                    "end": end_id,
-                    "time": hhmm,
-                    "slot": slot_of(minutes_l[m]),
-                    "episodes": str(done_eps),
-                    "budget_min": f"{budget_s / 60.0:.2f}",
-                    "seed": str(base_seed),
-                    # Đồ thị đã dùng để train: web phải suy luận trên CÙNG đồ thị này.
-                    "dataset": "final" if gpu_graph.has_levels else "stage1_reduced",
-                },
-            )
-
-    rows: list[dict[str, Any]] = []
-    for m, (start_id, end_id, hhmm) in enumerate(jobs):
-        minute = minutes_l[m]
-        travel = travel_per_job[m]
-        scores = scores_per_job[m]
-        row: dict[str, Any] = {
-            "status": "ok" if travel else "no_success",
-            "start": start_id,
-            "end": end_id,
-            "start_minute": int(minute),
-            "slot": slot_of(minute),
-            "budget_min": budget_s / 60.0,
-            "max_steps": max_steps,
-            "direct_min": pair_direct_minutes(graph, start_id, end_id, minute),
-            "n_episodes": done_eps,
-            "n_success": len(travel),
-            "min_min": min(travel) if travel else None,
-            "max_min": max(travel) if travel else None,
-            "mean_min": float(np.mean(travel)) if travel else None,
-            "mean_score": float(np.mean(scores)) if scores else 0.0,
-            "elapsed_s": elapsed_per_job,
-            "time": hhmm,
-            "seed": int(base_seed),
-            # Kết quả chính: policy đã train chạy greedy.
-            "greedy_success": bool(greedy["success"][m]),
-            "greedy_score": float(greedy["score"][m]),
-            "greedy_min": float(greedy["elapsed_min"][m]),
-            "greedy_n_pois": len(greedy["pois"][m]),
-            "greedy_pois": greedy["pois"][m],
-            "greedy_forced_steps": int(greedy["forced_steps"][m]),
-            # Episode tốt nhất (điểm POI cao nhất, tới B đúng hạn) gặp lúc train.
-            "best_score": best_per_job[m][0] if best_per_job[m] else None,
-            "best_min": best_per_job[m][1] if best_per_job[m] else None,
-            "n_forced_episodes": forced_eps_per_job[m],
-        }
-        if save_routes:
-            row["greedy_route"] = [int(graph.orig_node_idx[n]) for n in greedy["path"][m]]
-        if save_times:
-            row["travel_times_min"] = travel
-        rows.append(row)
-    return rows
-
-
-def ent_coef_val(ent_now: float) -> float:
-    return float(ent_now)
-
-
-def _load_pairwise_index(
-    jsonl_path: str | Path = PAIRWISE_JSONL_PATH,
-) -> dict[tuple[str, str, str], dict[str, Any]]:
-    path = Path(jsonl_path)
-    if not path.is_file():
-        return {}
-    stat = path.stat()
-    resolved = str(path.resolve())
-    cached = _PAIRWISE_INDEX_CACHE.get(resolved)
-    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-        return cached[2]
-    index: dict[tuple[str, str, str], dict[str, Any]] = {}
-    with path.open(encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            start = row.get("start")
-            end = row.get("end")
-            slot = row.get("slot")
-            if not (isinstance(start, str) and isinstance(end, str) and isinstance(slot, str)):
-                continue
-            key = (start, end, slot)
-            if key not in index or (index[key].get("status") != "ok" and row.get("status") == "ok"):
-                index[key] = row
-    _PAIRWISE_INDEX_CACHE[resolved] = (stat.st_mtime_ns, stat.st_size, index)
-    return index
-
-
-def lookup_pairwise_stats(
-    start: str,
-    end: str,
-    start_minute: int,
-    *,
-    jsonl_path: str | Path = PAIRWISE_JSONL_PATH,
-    fallback_jsonl_path: str | Path | None = PAIRWISE_CKPTS_JSONL_PATH,
-) -> dict[str, Any] | None:
-    """Look up precomputed Option C pairwise metrics for ``(start, end, slot)``."""
-    slot = slot_of(int(start_minute) % 1440)
-    row = _load_pairwise_index(jsonl_path).get((start, end, slot))
-    if row is None and fallback_jsonl_path is not None:
-        row = _load_pairwise_index(fallback_jsonl_path).get((start, end, slot))
-    if row is None:
-        return None
-    return {
-        "status": row.get("status"),
-        "start": row.get("start"),
-        "end": row.get("end"),
-        "slot": row.get("slot"),
-        "time": row.get("time"),
-        "direct_min": row.get("direct_min"),
-        "min_min": row.get("min_min"),
-        "max_min": row.get("max_min"),
-        "mean_min": row.get("mean_min"),
-        "mean_score": row.get("mean_score"),
-        "n_success": row.get("n_success"),
-        "n_episodes": row.get("n_episodes"),
-        "greedy_success": row.get("greedy_success"),
-        "greedy_score": row.get("greedy_score"),
-        "greedy_min": row.get("greedy_min"),
-        "greedy_n_pois": row.get("greedy_n_pois"),
-        "greedy_forced_steps": row.get("greedy_forced_steps"),
-        "best_score": row.get("best_score"),
-    }
-
-
 _FINAL_GRAPH: GraphData | None = None
 
 
@@ -1547,154 +974,33 @@ def checkpoint_dataset(path: str | Path) -> str:
         return (fh.metadata() or {}).get("dataset", "stage1_reduced")
 
 
-class PairwisePPOSolver:
-    """Pre-generated Pairwise PPO solver (CPU-only inference from ``.safetensors`` checkpoints)."""
+def solve_with_trained_ppo(
+    request: Any,
+    *,
+    data: Any,
+    checkpoint: str | Path | None = None,
+    num_rollouts: int = 4,
+) -> dict[str, Any]:
+    """Backend: giải một yêu cầu bằng MỘT model đã train (mặc định ``ppo_training.safetensors``).
 
-    def __init__(
-        self,
-        *,
-        cache_dir: str | Path = PAIRWISE_CACHE_DIR,
-        jsonl_path: str | Path = PAIRWISE_JSONL_PATH,
-        allow_train: bool = False,
-        episodes: int = 64,
-        episodes_per_update: int = 16,
-        max_steps: int = PAIR_MAX_STEPS,
-        hidden: int = 128,
-        num_rollouts: int = 4,
-        device: str = "cpu",
-    ) -> None:
-        self.cache_dir = Path(cache_dir)
-        self.jsonl_path = Path(jsonl_path)
-        self.allow_train = bool(allow_train)
-        self.episodes = int(episodes)
-        self.episodes_per_update = int(episodes_per_update)
-        self.max_steps = int(max_steps)
-        self.hidden = int(hidden)
-        self.num_rollouts = int(num_rollouts)
-        self.device = device
+    Model train trên data/final thì suy luận trên data/final (cùng đồ thị lúc train).
+    """
+    from busroute.routing.edge_metaheuristics import StreetBaseSolver, StreetContext
+    from busroute.routing.ppo_gpu_train import TRAINING_CHECKPOINT
 
-    def _resolve_checkpoint_paths(
-        self, start: str, end: str, start_minute: int, budget_min: float
-    ) -> tuple[str, Path, Path, list[Path]]:
-        slot = slot_of(int(start_minute) % 1440)
-        hhmm = SLOT_REP_TIME[slot]
-        tag = hhmm.replace(":", "")
-        std_st = self.cache_dir / f"{start}_{end}_{tag}.safetensors"
-        budget_tag = f"{int(round(budget_min))}m"
-        budget_st = self.cache_dir / f"{start}_{end}_{tag}_{budget_tag}.safetensors"
-        candidates = [std_st, budget_st]
-        return slot, std_st, budget_st, candidates
-
-    def solve_snapshot(
-        self,
-        request: Any,
-        *,
-        data: Any,
-    ) -> dict[str, Any]:
-        """Resolve a pre-generated ``.safetensors`` Pairwise PPO checkpoint and route."""
-        from busroute.routing.edge_metaheuristics import StreetBaseSolver, StreetContext
-        from busroute.routing.road_graph import NoRoadRouteError
-
-        request.check_cancelled()
-        slot0, std0, budget0, cands0 = self._resolve_checkpoint_paths(
-            request.start, request.end, request.start_minute, float(request.budget_min)
+    ckpt = Path(checkpoint) if checkpoint else TRAINING_CHECKPOINT
+    if not ckpt.is_absolute():
+        ckpt = _REPO_ROOT / ckpt
+    if not ckpt.is_file():
+        raise FileNotFoundError(
+            f"PPO model not found: {ckpt}. Train it with: python scripts/ppo_gpu_train.py"
         )
-        found = next((p for p in cands0 if p.is_file()), None)
-        if (found is None and self.allow_train) or (
-            found is not None and checkpoint_dataset(found) == "final"
-        ):
-            # Model train trên data/final -> suy luận trên đúng đồ thị đó (không vẽ đường cong
-            # stage1 vì số hiệu nút khác nhau).
-            context = StreetContext(graph=final_graph(), orig_coords=None, edge_geometries=None)
-        else:
-            base_parser = StreetPPOSolver(self.cache_dir / "_placeholder.safetensors")
-            context = StreetBaseSolver.parse_data(base_parser, data, request)
-        graph = context.graph
-
-        budget_s = float(request.budget_min) * 60.0
-        if not pair_feasible(graph, request.start, request.end, request.start_minute, budget_s):
-            raise NoRoadRouteError(
-                f"No feasible road route from {request.start} to {request.end} "
-                f"within {request.budget_min:.1f} min"
-            )
-
-        slot, std_path, budget_path, candidates = self._resolve_checkpoint_paths(
-            request.start, request.end, request.start_minute, float(request.budget_min)
-        )
-        train_seconds = 0.0
-        existing = next((p for p in candidates if p.is_file()), None)
-        if existing is not None:
-            ckpt_path = existing
-            source = "cached"
-        elif not self.allow_train:
-            row = lookup_pairwise_stats(
-                request.start, request.end, request.start_minute, jsonl_path=self.jsonl_path
-            )
-            stats_note = ""
-            if row and row.get("greedy_score") is not None:
-                stats_note = (
-                    f" Precomputed dataset ({slot}): greedy score {row['greedy_score']:.1f} "
-                    f"({row.get('greedy_n_pois', 0)} POIs, {row['greedy_min']:.1f} min)."
-                )
-            elif row and row.get("status") == "ok":
-                stats_note = (
-                    f" Precomputed dataset ({slot}): direct {row['direct_min']:.1f} min, "
-                    f"min–max {row['min_min']:.1f}–{row['max_min']:.1f} min, "
-                    f"avg score {row['mean_score']:.1f}."
-                )
-            hhmm_rep = SLOT_REP_TIME[slot]
-            raise ValueError(
-                f"No pre-generated Pairwise PPO checkpoint found at {std_path.name} "
-                f"(on-demand GPU training is disabled).{stats_note} "
-                f"Generate it offline with: python scripts/ppo_pairwise_gpu_train.py "
-                f"--pairs {request.start}:{request.end} --times {hhmm_rep} "
-                f"--save-checkpoints checkpoints/pairwise"
-            )
-        else:
-            ckpt_path = std_path if abs(float(request.budget_min) - 120.0) < 1e-6 else budget_path
-            source = "trained_on_demand"
-            dev = resolve_device(self.device)
-            if dev.type == "cuda":
-                torch.backends.cuda.matmul.allow_tf32 = True
-                torch.backends.cudnn.allow_tf32 = True
-            t0 = time.perf_counter()
-            gpu_graph = GPUGraphData(graph, dev)
-            hhmm = f"{(int(request.start_minute) // 60) % 24:02d}:{int(request.start_minute) % 60:02d}"
-            train_pairs_gpu(
-                gpu_graph,
-                [(request.start, request.end, hhmm)],
-                episodes=self.episodes,
-                episodes_per_update=self.episodes_per_update,
-                budget_s=budget_s,
-                max_steps=self.max_steps,
-                hidden=self.hidden,
-                base_seed=int(request.seed),
-                save_checkpoint_paths=[ckpt_path],
-                cancelled=request.cancelled,
-            )
-            train_seconds = round(time.perf_counter() - t0, 2)
-
-        request.check_cancelled()
-        loaded_model = load_street_checkpoint(ckpt_path, device="cpu")
-        snap = StreetPPOSolver(
-            ckpt_path,
-            model=loaded_model,
-            num_rollouts=self.num_rollouts,
-        ).solve_snapshot(request, context=context)
-
-        try:
-            rel_ckpt = str(ckpt_path.resolve().relative_to(_REPO_ROOT.resolve())).replace("\\", "/")
-        except ValueError:
-            rel_ckpt = str(ckpt_path)
-
-        snap["pairwise_stats"] = {
-            "slot": slot,
-            "source": source,
-            "checkpoint": rel_ckpt,
-            "train_seconds": train_seconds,
-            "episodes": self.episodes if source == "trained_on_demand" else None,
-            "jsonl_row": lookup_pairwise_stats(
-                request.start, request.end, request.start_minute, jsonl_path=self.jsonl_path
-            ),
-        }
-        return snap
+    request.check_cancelled()
+    if ckpt.suffix.lower() == ".safetensors" and checkpoint_dataset(ckpt) == "final":
+        context = StreetContext(graph=final_graph(), orig_coords=None, edge_geometries=None)
+    else:
+        context = StreetBaseSolver.parse_data(StreetPPOSolver(ckpt), data, request)
+    model = load_street_checkpoint(ckpt, device="cpu") if ckpt.suffix.lower() == ".safetensors" else None
+    return StreetPPOSolver(ckpt, model=model, num_rollouts=num_rollouts).solve_snapshot(
+        request, context=context
+    )

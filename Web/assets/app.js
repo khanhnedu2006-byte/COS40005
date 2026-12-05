@@ -150,7 +150,7 @@
   }
 
   const checkpointPaths = {
-    ppo: "checkpoints/ppo_reduced.zip",
+    ppo: "checkpoints/ppo_training.safetensors",
   };
 
   /** Update controls to reflect the selected solver's actual objective.
@@ -166,8 +166,7 @@
     $("checkpoint").disabled = !policy;
     $("checkpoint").required = policy;
     const objectives = {
-      ppo: "Follow a saved PPO policy edge-by-edge on the reduced road graph (with road width awareness).",
-      ppo_pairwise: "Use pre-generated pairwise PPO checkpoints from checkpoints/pairwise/ (CPU-only, no on-demand GPU training) with stats from results/ppo_pairwise_v2.jsonl.",
+      ppo: "Follow the trained PPO model (checkpoints/ppo_training.safetensors) edge-by-edge on the data/final road graph.",
       dijkstra: "Compare road connections by estimated travel time across traffic slots.",
     };
     $("algorithm-objective").textContent = objectives[algorithm]

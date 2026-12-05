@@ -147,7 +147,7 @@ def find_route(
         departure: Local departure time in HH:MM format.
         iterations: ALNS, VNS and ACO iteration budget.
         seed: ALNS, VNS and ACO sampling seed.
-        checkpoint: Required SB3 ZIP path for the selected PPO solver.
+        checkpoint: PPO model path; default ``checkpoints/ppo_training.safetensors``.
 
     Returns:
         Shared route snapshot with actual edge geometry, instructions, unique
@@ -180,15 +180,11 @@ def find_route(
         use_reduced=True,
     )
     if algorithm == "ppo":
-        if not checkpoint:
-            raise ValueError("Choose a trained checkpoint for the selected PPO solver")
-        from busroute.routing.ppo_train import StreetPPOSolver
+        from busroute.routing.ppo_pairwise_gpu import solve_with_trained_ppo
 
-        return cast("RouteSnapshot", StreetPPOSolver(checkpoint).solve_snapshot(request, data=data))
-    if algorithm == "ppo_pairwise":
-        from busroute.routing.ppo_pairwise_gpu import PairwisePPOSolver
-
-        return cast("RouteSnapshot", PairwisePPOSolver().solve_snapshot(request, data=data))
+        return cast(
+            "RouteSnapshot", solve_with_trained_ppo(request, data=data, checkpoint=checkpoint)
+        )
     solver_cls = POI_SOLVERS.get(algorithm)
     if solver_cls is None:
         raise ValueError(f"Unsupported algorithm: {algorithm}")

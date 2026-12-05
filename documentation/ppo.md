@@ -424,46 +424,27 @@ python scripts/visualize_ppo.py --start P001 --end P010 --seed 0 --out results/p
 
 ---
 
-## 10. Pairwise training (`scripts/ppo_pairwise_train.py`)
+## 10. Training one general model on GPU (`scripts/ppo_gpu_train.py`)
 
-Teacher's recipe: one specialist per `(origin, destination, start time)` instead of one generalist.
-`train_pair()` in `ppo_train.py` fixes O, D, start minute and a **2 h budget (7200 s)**; every episode
-restarts from O and ends on (1) reaching D or (2) `--max-steps` (default 512; 256–512), or running over budget.
-It runs **1024 episodes** (a PPO update every 16), collects the travel time (`elapsed_min`) of every
-episode that reaches D, and reports **min / max** next to the Dijkstra direct time.
+One PPO model learns to route every `(origin, destination, departure time, budget)`; the backend
+loads that single file, `checkpoints/ppo_training.safetensors`. The observation holds only relative
+features (progress to B, progress to POIs, road level, slack, time slot), so the same weights apply to
+any pair. (The earlier pairwise recipe, one model per pair and slot, was removed.)
 
-```bash
-python scripts/ppo_pairwise_train.py --pairs P001:P010 --times 08:00          # pilot
-python scripts/ppo_pairwise_train.py --pairs all --workers 11                  # 49*48 pairs x 5 times
-```
-
-- Start times default to the 5 slot representatives `08:00,11:15,14:30,17:45,20:30`.
-- Output is JSONL (`results/ppo_pairwise.jsonl`), one row per job, **resumable** (finished keys are skipped).
-  Pairs whose direct time x 1.05 exceeds the budget are recorded as `infeasible`.
-- `--device auto|cpu|cuda` moves only the PPO update to the device; episodes always run on a CPU copy of the
-  policy (the env is CPU-bound and batch-1 forward passes are slower on GPU). With `--workers > 1` use CPU.
-- Torch is pinned to 1 thread: batch-1 inference with 12 threads was ~7x slower (137 s vs 19 s per 32 episodes).
-- Pilot P001 -> P010 @ 08:00 (12 threads, before pinning): direct 12.8 min, min 97.8 / max 120.0 min,
-  1024/1024 reached D. The reward favours POI score, so routes fill the whole budget; min/max is the spread
-  of explored routes, not a shortest-path estimate.
-- Step-by-step instructions for another machine: `documentation/ppo_pairwise_howto.md`.
-
-### 10.1 Standardisation (Dec 2026)
-
-- **Data**: `GraphData.load()` now reads `data/final` (`road_nodes.csv`, `road_edges.csv`, `pois.csv`):
-  per-slot edge times from the dataset, `ring_deep` edges blocked in `ban_noon`/`ban_evening`
-  (also removed from the Dijkstra used by the mask), POI scores from `pois.csv`. The old parquet graph
-  is still available with `GraphData.load(REDUCED_DIR)`.
-- **Road-size reward** (`size_level`, points per km): big +0.1 (first pass over an edge only, so loops
-  on big roads earn nothing), medium 0, small −0.5, local −2.0. Override with `level_reward_per_km`.
-- **Shaping** is now potential-based in the strict sense: `F = γ·Φ(s') − Φ(s)`,
-  `Φ(s) = −0.02 · min(time to nearest uncollected POI, budget) / 60`, `Φ(terminal) = 0`, with Φ(s')
-  computed after the POI at s' is collected. Distances use the current time slot (was the start slot).
-- **Mask** looks one slot change ahead: if driving the edge plus returning to B crosses into the next
-  slot, the return time is `max(now, next slot)`, so the bus does not enter the ring right before a ban.
-  Forced steps (no safe edge) are counted.
-- **Evaluation**: after training, each job runs one greedy episode; `greedy_*` is the reported result.
-  `best_*` = best training episode by POI score. Multiple seeds via `--seeds`; summary script
-  `scripts/ppo_pairwise_summary.py`.
-- Observation feature 3 is finite when B is unreachable (was NaN); tie-breaks between equidistant POIs
-  pick the higher score so CPU and GPU envs stay identical (tested step by step).
+- **Epoch** = `--envs` (512) episodes run in parallel on the GPU, then one PPO update
+  (6 passes, minibatch 4096). Default 1024 epochs, about 180 M environment steps.
+- **Sampling**: the 5 time slots equally, a random minute inside the slot, a random ordered POI pair
+  from the training split, a budget in 30-240 min (30-90 min for the first 200 epochs as a curriculum),
+  raised when needed so the direct route fits. Pairs not reachable in that slot (ring ban) are skipped.
+- **Validation**: 10% of ordered POI pairs are held out; every 32 epochs the greedy policy runs on them
+  at the 5 representative times with a 120 min budget. Metric: mean POI score (0 if B is not reached).
+  The best model is written to `ppo_training.safetensors`, the latest to `ppo_training_last.safetensors`
+  (`--resume` continues from it). Early stop after 10 evaluations without improvement.
+- **Hyper-parameters**: hidden 256, gamma 0.998, GAE 0.95, lr 3e-4 to 3e-5, entropy 0.02 to 0.005,
+  clip 0.2, target KL 0.03, max 1024 steps per episode.
+- **Observation**: 15 features per outgoing edge + 13 global (8 + one-hot of the current slot).
+- **Data and reward** (`data/final`): per-slot edge times, `ring_deep` edges blocked during bans,
+  road-level reward (big +0.1/km first pass only, medium 0, small -0.5, local -2.0), POI score,
+  potential-based shaping `gamma*Phi(s') - Phi(s)`, success bonus / fail penalty; the action mask keeps
+  the bus able to reach B, looking one slot change ahead.
+- Step-by-step: `documentation/ppo_gpu_howto.md`.

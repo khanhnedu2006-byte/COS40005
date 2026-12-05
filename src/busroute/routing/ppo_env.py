@@ -97,7 +97,8 @@ def back_with_ban(
 # Số đặc trưng cho mỗi cạnh ứng viên và số đặc trưng toàn cục (kích thước quan sát).
 LEGACY_EDGE_FEATURES = 13
 EDGE_FEATURES = 15
-GLOBAL_FEATURES = 8
+# 8 đặc trưng gốc + 5 cờ one-hot khung giờ hiện tại (morning, ban_noon, afternoon, ban_evening, night).
+GLOBAL_FEATURES = 8 + len(SLOTS)
 
 
 def infer_edge_features(model: Any, max_degree: int) -> int:
@@ -818,6 +819,7 @@ class BusRouteEnv(gym.Env):
                 np.clip(here_poi / self.budget, 0, 1) if math.isfinite(here_poi) else 1.0,
                 self.collected.mean(),
                 self.steps / self.max_steps,
+                *[1.0 if slot == s else 0.0 for s in SLOTS],
             ],
             dtype=np.float32,
         )

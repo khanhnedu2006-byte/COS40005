@@ -36,8 +36,8 @@ Tiles and labels require internet access; the solvers use the local road graph.
 - [PPO routing](ppo.md): lossless graph reduction, `BusRouteEnv` MDP,
   `MaskablePPO` network architecture, episode-batch training loop, performance
   profile, benchmarks, and visualization/web inference.
-- [Pairwise PPO how-to](ppo_pairwise_howto.md): train per (O, D, start time) on another
-  machine, resume, CPU vs GPU.
+- [PPO GPU training how-to](ppo_gpu_howto.md): train the single PPO model
+  (`checkpoints/ppo_training.safetensors`) on GPU, resume, read the log.
 - [Visualization approaches](visualization.md): static Folium, native desktop
   plotting, and the current interactive browser map, including their tradeoffs.
 - [Web application and development guide](web-application.md): setup, HTTP

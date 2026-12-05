@@ -1,10 +1,7 @@
-"""Equivalence and end-to-end tests for the 100%-GPU vectorized pairwise PPO trainer."""
+"""Kiểm thử môi trường/policy GPU khớp bản CPU và train model PPO chung trên GPU."""
 
 from __future__ import annotations
 
-import importlib.util
-import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +13,6 @@ from busroute.routing.ppo_pairwise_gpu import (
     BatchedBusRouteEnv,
     BatchedStreetEdgePolicy,
     GPUGraphData,
-    train_pairs_gpu,
 )
 from busroute.routing.ppo_train import PAIR_BUDGET_S, _build_model
 from busroute.utils.timeslots import to_minutes
@@ -174,120 +170,29 @@ def test_batched_policy_matches_sb3_street_edge_policy(graph: GraphData) -> None
         torch.testing.assert_close(bent[m], sent, atol=1e-5, rtol=1e-5)
 
 
-def test_train_pairs_gpu_and_cli_resume(gpu_graph: GPUGraphData, tmp_path: Path) -> None:
-    """train_pairs_gpu produces valid rows and CLI resume skips completed jobs."""
-    jobs = [("P001", "P010", "08:00"), ("P001", "P002", "14:30")]
-    rows = train_pairs_gpu(
-        gpu_graph,
-        jobs,
-        episodes=8,
-        episodes_per_update=4,
-        max_steps=512,
-        hidden=32,
-        update_passes=2,
-        batch_size=64,
-        save_checkpoints_dir=tmp_path / "ckpts",
-    )
-    assert len(rows) == 2
-    for row in rows:
-        assert row["n_episodes"] == 8
-        assert "travel_times_min" not in row
-        if row["n_success"] > 0:
-            assert row["status"] == "ok"
-            assert row["direct_min"] - 1e-3 <= row["min_min"] <= row["max_min"] <= 120.0 + 1e-3
-    st1 = tmp_path / "ckpts" / "P001_P010_0800.safetensors"
-    st2 = tmp_path / "ckpts" / "P001_P002_1430.safetensors"
-    assert st1.exists() and st2.exists()
-    from busroute.routing.ppo_pairwise_gpu import load_street_policy_safetensors
-
-    loaded = load_street_policy_safetensors(st1, device="cpu")
-    assert loaded.policy.hidden_dim == 32
-
-    # Verify CLI resume on JSONL.
-    cli_path = Path(__file__).resolve().parents[1] / "scripts" / "ppo_pairwise_gpu_train.py"
-    spec = importlib.util.spec_from_file_location("ppo_pairwise_gpu_cli", cli_path)
-    cli = importlib.util.module_from_spec(spec)
-    sys.modules["ppo_pairwise_gpu_cli"] = cli
-    assert spec.loader is not None
-    spec.loader.exec_module(cli)
-
-    out = tmp_path / "r.jsonl"
-    argv = [
-        "--pairs", "P001:P010,P001:P002",
-        "--times", "08:00",
-        "--episodes", "4",
-        "--episodes-per-update", "4",
-        "--jobs-per-batch", "2",
-        "--hidden", "32",
-        "--out", str(out),
-    ]
-    cli.main(argv)
-    lines1 = [json.loads(x) for x in out.read_text(encoding="utf-8").splitlines()]
-    assert len(lines1) == 2
-    cli.main(argv)
-    lines2 = out.read_text(encoding="utf-8").splitlines()
-    assert len(lines2) == 2
-
-
-def test_pairwise_solver_cache_and_web_api(tmp_path: Path) -> None:
-    """PairwisePPOSolver trains on-demand, caches checkpoint, and /api/pairwise-stats serves JSONL rows."""
-    from fastapi.testclient import TestClient
-
-    from Web.app import create_app
+def test_general_gpu_training_and_backend(gpu_graph: GPUGraphData, tmp_path: Path) -> None:
+    """Train 2 epoch nhỏ -> 1 file .safetensors; resume chạy tiếp; backend giải được bằng file đó."""
     from busroute.routing.base import RoadDatasetSpec, RouteRequest
-    from busroute.routing.ppo_env import BASE_DIR, REDUCED_DIR, WIDTHS_FILE
-    from busroute.routing.ppo_pairwise_gpu import (
-        PAIRWISE_JSONL_PATH,
-        PairwisePPOSolver,
-        lookup_pairwise_stats,
-    )
+    from busroute.routing.ppo_env import BASE_DIR, WIDTHS_FILE
+    from busroute.routing.ppo_gpu_train import train_general_gpu
+    from busroute.routing.ppo_pairwise_gpu import checkpoint_dataset, solve_with_trained_ppo
     from busroute.routing.road_graph import configured_points
 
+    best, last, log = tmp_path / "ppo_training.safetensors", tmp_path / "last.safetensors", tmp_path / "log.csv"
+    kw = dict(envs=8, max_steps=256, minibatch=512, hidden=32, eval_every=2, curriculum_epochs=1,
+              checkpoint=best, last_checkpoint=last, log_path=log, log=lambda *_: None)
+    res = train_general_gpu(gpu_graph, epochs=2, **kw)
+    assert best.is_file() and last.is_file() and res["epoch"] == 2
+    assert checkpoint_dataset(best) == "final"
+    res2 = train_general_gpu(gpu_graph, epochs=3, resume=True, **kw)
+    assert res2["epoch"] == 3
+    assert len(log.read_text(encoding="utf-8").strip().splitlines()) == 1 + 3
+
     data = RoadDatasetSpec.from_raw(
-        BASE_DIR / "nodes_base.parquet",
-        BASE_DIR / "edges_base.parquet",
-        WIDTHS_FILE,
-        configured_points(),
-        reduced_dir=REDUCED_DIR,
-        use_reduced=True,
+        BASE_DIR / "nodes_base.parquet", BASE_DIR / "edges_base.parquet", WIDTHS_FILE,
+        configured_points(), reduced_dir=REDUCED_DIR, use_reduced=True,
     )
     req = RouteRequest.from_departure("P001", "P010", 120.0, departure="08:15", seed=0)
-    cache_dir = tmp_path / "pairwise_cache"
-
-    # Default solver never trains on-demand when no pre-generated checkpoint exists.
-    strict_solver = PairwisePPOSolver(cache_dir=cache_dir, num_rollouts=2)
-    with pytest.raises(ValueError, match="on-demand GPU training is disabled"):
-        strict_solver.solve_snapshot(req, data=data)
-
-    # Pre-generate one checkpoint offline, then verify default solver loads it cleanly (CPU-only).
-    trainer_solver = PairwisePPOSolver(
-        cache_dir=cache_dir,
-        allow_train=True,
-        episodes=8,
-        episodes_per_update=4,
-        hidden=32,
-        num_rollouts=2,
-    )
-    snap1 = trainer_solver.solve_snapshot(req, data=data)
-    assert snap1["route"][0] == "P001" and snap1["route"][-1] == "P010"
-    assert snap1["duration_min"] <= 120.0 + 1e-3
-    assert snap1["pairwise_stats"]["source"] == "trained_on_demand"
-    assert snap1["pairwise_stats"]["slot"] == "morning"
-    assert Path(snap1["pairwise_stats"]["checkpoint"]).is_file()
-
-    # Default solver now serves the pre-generated checkpoint with zero training.
-    snap2 = strict_solver.solve_snapshot(req, data=data)
-    assert snap2["pairwise_stats"]["source"] == "cached"
-    assert snap2["pairwise_stats"]["train_seconds"] == 0.0
-
-    # Verify /api/pairwise-stats endpoint serves precomputed Option C JSONL row.
-    if PAIRWISE_JSONL_PATH.is_file():
-        row = lookup_pairwise_stats("P001", "P010", 8 * 60 + 15)
-        assert row is not None and row["slot"] == "morning"
-        with TestClient(create_app()) as client:
-            resp = client.get("/api/pairwise-stats", params={"start": "P001", "end": "P010", "departure": "08:15"})
-            assert resp.status_code == 200
-            payload = resp.json()
-            assert payload["slot"] == "morning"
-            assert payload["stats"]["start"] == "P001"
-            assert payload["stats"]["end"] == "P010"
+    snap = solve_with_trained_ppo(req, data=data, checkpoint=best, num_rollouts=2)
+    assert snap["route"][0] == "P001" and snap["route"][-1] == "P010"
+    assert snap["duration_min"] <= 120.0 + 1e-3

@@ -153,7 +153,7 @@ class StreetEdgePolicy(MaskableActorCriticPolicy):
         *,
         hidden_dim: int = 128,
         edge_features: int = 13,
-        global_features: int = 8,
+        global_features: int = 13,
         **kwargs: Any,
     ) -> None:
         self.hidden_dim = int(hidden_dim)

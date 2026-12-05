@@ -65,8 +65,7 @@
               <option value="alns">ALNS — adaptive neighbourhood search</option>
               <option value="vns">VNS — variable neighbourhood search</option>
               <option value="aco">ACO — ant colony optimisation</option>
-              <option value="ppo">PPO — reduced road edges</option>
-              <option value="ppo_pairwise">Pairwise PPO — specialist per (O, D, slot)</option>
+              <option value="ppo">PPO — trained model (ppo_training.safetensors)</option>
             </select></label
           >
           <p id="algorithm-objective" class="algorithm-objective">
@@ -101,7 +100,7 @@
             /></label>
           </div>
           <label id="checkpoint-field" for="checkpoint" hidden>PPO checkpoint
-            <input id="checkpoint" name="checkpoint" type="text" value="checkpoints/ppo_reduced.zip" disabled />
+            <input id="checkpoint" name="checkpoint" type="text" value="checkpoints/ppo_training.safetensors" disabled />
           </label>
           <div id="form-error" class="error" role="alert" hidden></div>
           <div class="run-buttons">
