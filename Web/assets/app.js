@@ -81,6 +81,7 @@
       );
     }
     updateMarkers();
+    if (typeof refreshPairwisePreview === "function") refreshPairwisePreview();
   }
   /** Toggle the input panel or explicitly set its collapsed state.
    * @param {boolean} [force] - Requested state; omit to toggle.
@@ -102,6 +103,7 @@
   $("collapse").onclick = () => collapse();
   $("start").onchange = endpointNames;
   $("end").onchange = endpointNames;
+  $("departure").onchange = refreshPairwisePreview;
 
   /** Populate endpoint dropdowns with hubs, POIs, then other locations.
    * Sort point IDs numerically within each group.
@@ -165,12 +167,71 @@
     $("checkpoint").required = policy;
     const objectives = {
       ppo: "Follow a saved PPO policy edge-by-edge on the reduced road graph (with road width awareness).",
+      ppo_pairwise: "Use pre-generated pairwise PPO checkpoints from checkpoints/pairwise/ (CPU-only, no on-demand GPU training) with stats from results/ppo_pairwise.jsonl.",
       dijkstra: "Compare road connections by estimated travel time across traffic slots.",
     };
     $("algorithm-objective").textContent = objectives[algorithm]
       ?? "Maximise unique POI score within the time budget. Narrow-road-weighted distance breaks score ties.";
+    refreshPairwisePreview();
   }
   $("algorithm").onchange = algorithmInputs;
+
+  /** Format precomputed Option C pairwise JSONL row into concise readable text.
+   * @param {string} slot
+   * @param {Record<string, unknown> | null} row
+   * @returns {string}
+   */
+  function formatPairwiseRow(slot, row) {
+    if (!row) {
+      return `Pairwise dataset (${slot}): no precomputed row for this pair in results/ppo_pairwise.jsonl.`;
+    }
+    if (row.status === "infeasible") {
+      const direct = typeof row.direct_min === "number" ? `${row.direct_min.toFixed(1)} min direct` : "unreachable";
+      return `Pairwise dataset (${slot}): infeasible at 120 min (${direct}).`;
+    }
+    if (row.status !== "ok") {
+      return `Pairwise dataset (${slot}): ${row.n_success ?? 0}/${row.n_episodes ?? 0} episodes reached destination.`;
+    }
+    const direct = typeof row.direct_min === "number" ? `${row.direct_min.toFixed(1)} min` : "—";
+    const minM = typeof row.min_min === "number" ? row.min_min.toFixed(1) : "—";
+    const maxM = typeof row.max_min === "number" ? row.max_min.toFixed(1) : "—";
+    const meanM = typeof row.mean_min === "number" ? row.mean_min.toFixed(1) : "—";
+    const score = typeof row.mean_score === "number" ? row.mean_score.toFixed(1) : "—";
+    return `Pairwise dataset (${slot}): direct ${direct} · min–max ${minM}–${maxM} min (mean ${meanM} min, avg score ${score}, ok ${row.n_success}/${row.n_episodes}).`;
+  }
+
+  let pairwisePreviewToken = 0;
+
+  /** Fetch live precomputed Option C stats whenever Pairwise PPO is selected.
+   * @returns {Promise<void>}
+   */
+  async function refreshPairwisePreview() {
+    const el = $("pairwise-preview");
+    if (!el) return;
+    if ($("algorithm").value !== "ppo_pairwise") {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    const start = $("start").value.trim();
+    const end = $("end").value.trim();
+    const departure = $("departure").value || "08:00";
+    if (!start || !end || start === end) {
+      el.hidden = true;
+      el.textContent = "";
+      return;
+    }
+    const token = ++pairwisePreviewToken;
+    try {
+      const qs = new URLSearchParams({ start, end, departure });
+      const data = await api(`/api/pairwise-stats?${qs.toString()}`);
+      if (token !== pairwisePreviewToken || $("algorithm").value !== "ppo_pairwise") return;
+      el.textContent = formatPairwiseRow(data.slot, data.stats);
+      el.hidden = false;
+    } catch {
+      if (token === pairwisePreviewToken) el.hidden = true;
+    }
+  }
 
   /** Fetch a JSON API response and turn HTTP failures into readable errors.
    * @template T
@@ -588,8 +649,25 @@
     state.guideStopIndex = 0;
     selectGuideStop(0, false);
     const params = state.params;
+    const algoLabel = params.algorithm === "ppo_pairwise" ? "PAIRWISE PPO" : params.algorithm.toUpperCase();
     $("guide-context").textContent =
-      `${params.algorithm.toUpperCase()} · ${params.departure} · ${params.budget_min} min budget · ${result.distance_km.toFixed(2)} km`;
+      `${algoLabel} · ${params.departure} · ${params.budget_min} min budget · ${result.distance_km.toFixed(2)} km`;
+    const pwEl = $("guide-pairwise");
+    if (pwEl) {
+      const pw = result.pairwise_stats;
+      if (pw) {
+        const origin =
+          pw.source === "cached"
+            ? `Loaded cached specialist (${pw.checkpoint})`
+            : `Trained specialist on-demand in ${pw.train_seconds}s (${pw.episodes} eps, saved to ${pw.checkpoint})`;
+        const datasetText = pw.jsonl_row ? ` — ${formatPairwiseRow(pw.slot, pw.jsonl_row)}` : "";
+        pwEl.textContent = `${origin}${datasetText}`;
+        pwEl.hidden = false;
+      } else {
+        pwEl.hidden = true;
+        pwEl.textContent = "";
+      }
+    }
     $("guide-collected").textContent =
       `${result.collected.length} POIs within 100 m of the approximate road path: ${result.collected.map(id => state.byId.get(id)?.name || id).join(", ") || "none"}.`;
     const directions = $("road-directions-list");
@@ -781,7 +859,9 @@
       if (state.runId !== runId || !state.active) return;
       if (outcome.status === "running") {
         $("search-state").textContent =
-          `${state.params.algorithm.toUpperCase()} is finding your route…`;
+          state.params.algorithm === "ppo_pairwise"
+            ? "PAIRWISE PPO is routing from pre-generated checkpoint…"
+            : `${state.params.algorithm.toUpperCase()} is finding your route…`;
         window.setTimeout(() => pollRun(runId), 350);
         return;
       }

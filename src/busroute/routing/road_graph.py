@@ -134,9 +134,11 @@ class RoadGraph:
         *,
         time_params=None,
         orig_coords=None,
+        edge_geometries=None,
     ):
         self.cancelled = cancelled
         self.orig_coords = orig_coords
+        self.edge_geometries = edge_geometries
         self.time_params = (
             time_params
             if time_params is not None
@@ -153,6 +155,11 @@ class RoadGraph:
         self.nodes = nodes.reset_index(drop=True)
         self.snapped, self.snap_distances, self.scale = snap_points(self.nodes, points)
         self.coords = self.nodes[["lon", "lat"]].to_numpy()
+        self.orig_node_idx = (
+            self.nodes["orig_node_idx"].to_numpy(np.int64)
+            if "orig_node_idx" in self.nodes.columns
+            else self.nodes["node_idx"].to_numpy(np.int64)
+        )
         self.pois = sorted(p["id"] for p in points if p["kind"] == "poi")
         self.scores = [float(self.points[p]["score"]) for p in self.pois]
         position = {int(n): i for i, n in enumerate(self.nodes.node_idx)}
@@ -235,6 +242,19 @@ class RoadGraph:
         nodes_df, edges_df, orig_coords = resolve_road_tables(
             nodes_path, edges_path, reduced_dir=reduced_dir, use_reduced=use_reduced
         )
+        from busroute.graph.edge_geometry import DEFAULT_GEOMETRY_FILE, load_edge_geometries
+
+        sidecar = Path(nodes_path).resolve().parent / "edge_geometries.parquet"
+        geom_path = (
+            sidecar
+            if sidecar.is_file()
+            else (DEFAULT_GEOMETRY_FILE if orig_coords is not None else None)
+        )
+        edge_geoms = (
+            load_edge_geometries(geom_path)
+            if geom_path is not None and geom_path.is_file()
+            else None
+        )
         return cls(
             nodes_df,
             edges_df,
@@ -242,6 +262,7 @@ class RoadGraph:
             points,
             cancelled,
             orig_coords=orig_coords,
+            edge_geometries=edge_geoms,
         )
 
     def check_cancelled(self):
@@ -301,27 +322,27 @@ class RoadGraph:
             raise ValueError(
                 "Road route did not reach the destination within the time budget"
             )
+        from busroute.graph.edge_geometry import expand_edge_polyline
+
         step_coords = [self.coords[source].tolist()] + [
             self.coords[self.v[e]].tolist() for e in edges
         ]
         geom_coords = [self.coords[source].tolist()]
+        edge_polylines = []
         for edge in edges:
-            via_raw = self.via_nodes[edge]
-            if self.orig_coords is not None and via_raw:
-                for token in via_raw.split(";"):
-                    if not token:
-                        continue
-                    vid = int(token)
-                    if 0 <= vid < len(self.orig_coords) and np.all(
-                        np.isfinite(self.orig_coords[vid])
-                    ):
-                        geom_coords.append(
-                            [
-                                float(self.orig_coords[vid, 0]),
-                                float(self.orig_coords[vid, 1]),
-                            ]
-                        )
-            geom_coords.append(self.coords[self.v[edge]].tolist())
+            u_idx = int(self.u[edge])
+            v_idx = int(self.v[edge])
+            poly = expand_edge_polyline(
+                int(self.orig_node_idx[u_idx]),
+                int(self.orig_node_idx[v_idx]),
+                self.via_nodes[edge],
+                self.coords[u_idx].tolist(),
+                self.coords[v_idx].tolist(),
+                self.orig_coords,
+                self.edge_geometries,
+            )
+            edge_polylines.append(poly)
+            geom_coords.extend(poly[1:])
         if len(step_coords) == 1:
             step_coords.append(step_coords[0][:])
             geom_coords.append(geom_coords[0][:])
@@ -348,7 +369,9 @@ class RoadGraph:
             "unknown_width_m": sum(
                 length for length, width, _ in details if width is None
             ),
-            "instructions": road_instructions(step_coords, details, self.scale),
+            "instructions": road_instructions(
+                step_coords, details, self.scale, edge_polylines=edge_polylines
+            ),
         }
 
     def snapshot(self, problem, result):

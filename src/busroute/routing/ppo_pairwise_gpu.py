@@ -12,9 +12,10 @@ updates.
 
 from __future__ import annotations
 
+import json
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -30,20 +31,33 @@ from busroute.routing.ppo_env import (
     GLOBAL_FEATURES,
     MAX_WIDTH_NORM_M,
     NARROW_WIDTH_M,
-    BusRouteEnv,
     GraphData,
 )
 from busroute.routing.ppo_train import (
     PAIR_BUDGET_S,
     PAIR_EPISODES,
     PAIR_MAX_STEPS,
-    _build_model,
+    StreetPPOSolver,
     pair_direct_minutes,
+    pair_feasible,
     pair_seed,
+    resolve_device,
 )
 from busroute.utils.timeslots import slot_of, to_minutes
 
 SLOT_TO_IDX: dict[str, int] = {s: i for i, s in enumerate(SLOTS)}
+SLOT_REP_TIME: dict[str, str] = {
+    "morning": "08:00",
+    "ban_noon": "11:15",
+    "afternoon": "14:30",
+    "ban_evening": "17:45",
+    "night": "20:30",
+}
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+PAIRWISE_CACHE_DIR = _REPO_ROOT / "checkpoints" / "pairwise"
+PAIRWISE_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise.jsonl"
+PAIRWISE_CKPTS_JSONL_PATH = _REPO_ROOT / "results" / "ppo_pairwise_ckpts.jsonl"
+_PAIRWISE_INDEX_CACHE: dict[str, tuple[int, int, dict[tuple[str, str, str], dict[str, Any]]]] = {}
 
 
 class GPUGraphData:
@@ -718,6 +732,128 @@ class BatchedStreetEdgePolicy(nn.Module):
             s_layer.weight.copy_(b_layer.weight[slot_idx].detach().to(s_layer.weight.device))
             s_layer.bias.copy_(b_layer.bias[slot_idx].detach().to(s_layer.bias.device))
 
+    @torch.no_grad()
+    def slot_state_dict(self, slot_idx: int) -> dict[str, torch.Tensor]:
+        """Extract slot ``slot_idx`` weights as CPU ``float32`` tensors keyed like ``StreetEdgePolicy``."""
+        layer_map = [
+            ("mlp_extractor.actor_edge_enc.0", self.a_lin1),
+            ("mlp_extractor.actor_edge_enc.1", self.a_ln1),
+            ("mlp_extractor.actor_edge_enc.3", self.a_lin2),
+            ("mlp_extractor.actor_edge_enc.4", self.a_ln2),
+            ("mlp_extractor.actor_head.0", self.a_head1),
+            ("mlp_extractor.actor_head.2", self.a_head2),
+            ("mlp_extractor.critic_edge_enc.0", self.c_lin1),
+            ("mlp_extractor.critic_edge_enc.1", self.c_ln1),
+            ("mlp_extractor.critic_head.0", self.c_head1),
+            ("mlp_extractor.critic_head.2", self.c_head2),
+            ("value_net", self.v_net),
+        ]
+        state: dict[str, torch.Tensor] = {}
+        for prefix, layer in layer_map:
+            state[f"{prefix}.weight"] = (
+                layer.weight[slot_idx].detach().to(device="cpu", dtype=torch.float32).contiguous()
+            )
+            state[f"{prefix}.bias"] = (
+                layer.bias[slot_idx].detach().to(device="cpu", dtype=torch.float32).contiguous()
+            )
+        return state
+
+
+def save_street_policy_safetensors(
+    state_dict: dict[str, torch.Tensor],
+    path: str | Path,
+    *,
+    num_edges: int,
+    edge_features: int = EDGE_FEATURES,
+    global_features: int = GLOBAL_FEATURES,
+    hidden_dim: int = 128,
+    extra_metadata: dict[str, str] | None = None,
+) -> Path:
+    """Save ``StreetEdgePolicy`` weights + architecture metadata atomically as ``.safetensors``."""
+    from safetensors.torch import save_file
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tensors = {
+        k: v.detach().to(device="cpu", dtype=torch.float32).contiguous()
+        for k, v in state_dict.items()
+    }
+    metadata: dict[str, str] = {
+        "format": "cos40005_street_edge_ppo_v1",
+        "num_edges": str(int(num_edges)),
+        "edge_features": str(int(edge_features)),
+        "global_features": str(int(global_features)),
+        "hidden_dim": str(int(hidden_dim)),
+    }
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            metadata[str(k)] = str(v)
+    tmp = target.with_name(target.name + ".tmp")
+    save_file(tensors, str(tmp), metadata=metadata)
+    tmp.replace(target)
+    return target
+
+
+def load_street_policy_safetensors(
+    path: str | Path, *, device: str | torch.device = "cpu"
+) -> Any:
+    """Load a ``.safetensors`` ``StreetEdgePolicy`` into a ``MaskablePPO`` shell (zero pickle)."""
+    import gymnasium as gym
+    from gymnasium import spaces
+    from safetensors import safe_open
+    from sb3_contrib import MaskablePPO
+    from stable_baselines3.common.vec_env import DummyVecEnv
+
+    from busroute.routing.ppo_policies import StreetEdgePolicy
+
+    tensors: dict[str, torch.Tensor] = {}
+    with safe_open(str(path), framework="pt", device=str(device)) as fh:
+        meta = fh.metadata() or {}
+        for k in fh.keys():
+            tensors[k] = fh.get_tensor(k)
+
+    num_edges = int(meta.get("num_edges", 5))
+    edge_features = int(meta.get("edge_features", EDGE_FEATURES))
+    global_features = int(meta.get("global_features", GLOBAL_FEATURES))
+    hidden_dim = int(meta.get("hidden_dim", 128))
+    obs_dim = num_edges * edge_features + global_features
+
+    class _DummyEnv(gym.Env):
+        def __init__(self) -> None:
+            self.observation_space = spaces.Box(
+                low=-np.inf, high=np.inf, shape=(obs_dim,), dtype=np.float32
+            )
+            self.action_space = spaces.Discrete(num_edges)
+
+        def reset(self, *, seed: int | None = None, options: dict[str, Any] | None = None):
+            return np.zeros(obs_dim, dtype=np.float32), {}
+
+        def step(self, action: int):
+            return np.zeros(obs_dim, dtype=np.float32), 0.0, True, False, {}
+
+    model = MaskablePPO(
+        StreetEdgePolicy,
+        DummyVecEnv([_DummyEnv]),
+        policy_kwargs={
+            "hidden_dim": hidden_dim,
+            "edge_features": edge_features,
+            "global_features": global_features,
+            "ortho_init": False,
+        },
+        device=device,
+        verbose=0,
+    )
+    model.policy.load_state_dict(tensors, strict=True)
+    return model
+
+
+def load_street_checkpoint(path: str | Path, *, device: str | torch.device = "cpu") -> Any:
+    """Load a ``.safetensors`` ``StreetEdgePolicy`` checkpoint."""
+    p = Path(path)
+    if p.suffix.lower() != ".safetensors":
+        raise ValueError(f"Expected a .safetensors checkpoint, got: {p}")
+    return load_street_policy_safetensors(p, device=device)
+
 
 class MaskedBatchedAdam:
     """Per-model Adam (``eps=1e-5``, matching SB3) that freezes early-stopped models cleanly."""
@@ -805,7 +941,9 @@ def train_pairs_gpu(
     base_seed: int = 0,
     init_checkpoint: str | Path | None = None,
     save_checkpoints_dir: str | Path | None = None,
+    save_checkpoint_paths: Sequence[Path] | None = None,
     save_times: bool = False,
+    cancelled: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
     """Train ``M = len(jobs)`` independent pairwise PPO specialists in parallel on GPU."""
     M = len(jobs)
@@ -839,9 +977,7 @@ def train_pairs_gpu(
         seeds=seeds_l,
     ).to(dev)
     if init_checkpoint is not None:
-        from sb3_contrib import MaskablePPO
-
-        init_model = MaskablePPO.load(str(init_checkpoint), device="cpu")
+        init_model = load_street_checkpoint(init_checkpoint, device="cpu")
         policy.load_from_sb3(init_model.policy)
 
     actor_params = policy.actor_parameters()
@@ -889,6 +1025,8 @@ def train_pairs_gpu(
     done_eps = 0
 
     for u in range(n_updates):
+        if cancelled is not None and cancelled():
+            raise InterruptedError("Pairwise PPO training cancelled")
         progress = u / max(n_updates, 1)
         optimizer.lr = learning_rate * (1.0 - 0.9 * progress)
         ent_now = ent_coef + (ent_floor - ent_coef) * progress
@@ -1090,23 +1228,33 @@ def train_pairs_gpu(
     elapsed_batch = time.perf_counter() - t_batch_start
     elapsed_per_job = elapsed_batch / M
 
-    # Optional checkpoint export in standard SB3 MaskablePPO .zip format.
-    if save_checkpoints_dir is not None:
-        ckpt_dir = Path(save_checkpoints_dir)
-        ckpt_dir.mkdir(parents=True, exist_ok=True)
-        cpu_env = BusRouteEnv(graph, max_episode_steps=max_steps)
-        template = _build_model(
-            graph,
-            cpu_env,
-            {"max_episode_steps": max_steps},
-            hidden=hidden,
-            learning_rate=learning_rate,
-            seed=base_seed,
-            device=torch.device("cpu"),
-        )
+    # Optional checkpoint export in pure .safetensors format (zero pickle / zero zip).
+    if save_checkpoints_dir is not None or save_checkpoint_paths is not None:
         for m, (start_id, end_id, hhmm) in enumerate(jobs):
-            policy.export_to_sb3(m, template.policy)
-            template.save(ckpt_dir / f"{start_id}_{end_id}_{hhmm.replace(':', '')}.zip")
+            if save_checkpoint_paths is not None:
+                target_path = Path(save_checkpoint_paths[m])
+            else:
+                assert save_checkpoints_dir is not None
+                target_path = (
+                    Path(save_checkpoints_dir)
+                    / f"{start_id}_{end_id}_{hhmm.replace(':', '')}.safetensors"
+                )
+            save_street_policy_safetensors(
+                policy.slot_state_dict(m),
+                target_path,
+                num_edges=gpu_graph.K,
+                edge_features=EDGE_FEATURES,
+                global_features=GLOBAL_FEATURES,
+                hidden_dim=hidden,
+                extra_metadata={
+                    "start": start_id,
+                    "end": end_id,
+                    "time": hhmm,
+                    "slot": slot_of(minutes_l[m]),
+                    "episodes": str(done_eps),
+                    "budget_min": f"{budget_s / 60.0:.2f}",
+                },
+            )
 
     rows: list[dict[str, Any]] = []
     for m, (start_id, end_id, hhmm) in enumerate(jobs):
@@ -1139,3 +1287,204 @@ def train_pairs_gpu(
 
 def ent_coef_val(ent_now: float) -> float:
     return float(ent_now)
+
+
+def _load_pairwise_index(
+    jsonl_path: str | Path = PAIRWISE_JSONL_PATH,
+) -> dict[tuple[str, str, str], dict[str, Any]]:
+    path = Path(jsonl_path)
+    if not path.is_file():
+        return {}
+    stat = path.stat()
+    resolved = str(path.resolve())
+    cached = _PAIRWISE_INDEX_CACHE.get(resolved)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
+    index: dict[tuple[str, str, str], dict[str, Any]] = {}
+    with path.open(encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            start = row.get("start")
+            end = row.get("end")
+            slot = row.get("slot")
+            if not (isinstance(start, str) and isinstance(end, str) and isinstance(slot, str)):
+                continue
+            key = (start, end, slot)
+            if key not in index or (index[key].get("status") != "ok" and row.get("status") == "ok"):
+                index[key] = row
+    _PAIRWISE_INDEX_CACHE[resolved] = (stat.st_mtime_ns, stat.st_size, index)
+    return index
+
+
+def lookup_pairwise_stats(
+    start: str,
+    end: str,
+    start_minute: int,
+    *,
+    jsonl_path: str | Path = PAIRWISE_JSONL_PATH,
+    fallback_jsonl_path: str | Path | None = PAIRWISE_CKPTS_JSONL_PATH,
+) -> dict[str, Any] | None:
+    """Look up precomputed Option C pairwise metrics for ``(start, end, slot)``."""
+    slot = slot_of(int(start_minute) % 1440)
+    row = _load_pairwise_index(jsonl_path).get((start, end, slot))
+    if row is None and fallback_jsonl_path is not None:
+        row = _load_pairwise_index(fallback_jsonl_path).get((start, end, slot))
+    if row is None:
+        return None
+    return {
+        "status": row.get("status"),
+        "start": row.get("start"),
+        "end": row.get("end"),
+        "slot": row.get("slot"),
+        "time": row.get("time"),
+        "direct_min": row.get("direct_min"),
+        "min_min": row.get("min_min"),
+        "max_min": row.get("max_min"),
+        "mean_min": row.get("mean_min"),
+        "mean_score": row.get("mean_score"),
+        "n_success": row.get("n_success"),
+        "n_episodes": row.get("n_episodes"),
+    }
+
+
+class PairwisePPOSolver:
+    """Pre-generated Pairwise PPO solver (CPU-only inference from ``.safetensors`` checkpoints)."""
+
+    def __init__(
+        self,
+        *,
+        cache_dir: str | Path = PAIRWISE_CACHE_DIR,
+        jsonl_path: str | Path = PAIRWISE_JSONL_PATH,
+        allow_train: bool = False,
+        episodes: int = 64,
+        episodes_per_update: int = 16,
+        max_steps: int = PAIR_MAX_STEPS,
+        hidden: int = 128,
+        num_rollouts: int = 4,
+        device: str = "cpu",
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.jsonl_path = Path(jsonl_path)
+        self.allow_train = bool(allow_train)
+        self.episodes = int(episodes)
+        self.episodes_per_update = int(episodes_per_update)
+        self.max_steps = int(max_steps)
+        self.hidden = int(hidden)
+        self.num_rollouts = int(num_rollouts)
+        self.device = device
+
+    def _resolve_checkpoint_paths(
+        self, start: str, end: str, start_minute: int, budget_min: float
+    ) -> tuple[str, Path, Path, list[Path]]:
+        slot = slot_of(int(start_minute) % 1440)
+        hhmm = SLOT_REP_TIME[slot]
+        tag = hhmm.replace(":", "")
+        std_st = self.cache_dir / f"{start}_{end}_{tag}.safetensors"
+        budget_tag = f"{int(round(budget_min))}m"
+        budget_st = self.cache_dir / f"{start}_{end}_{tag}_{budget_tag}.safetensors"
+        candidates = [std_st, budget_st]
+        return slot, std_st, budget_st, candidates
+
+    def solve_snapshot(
+        self,
+        request: Any,
+        *,
+        data: Any,
+    ) -> dict[str, Any]:
+        """Resolve a pre-generated ``.safetensors`` Pairwise PPO checkpoint and route."""
+        from busroute.routing.edge_metaheuristics import StreetBaseSolver
+        from busroute.routing.road_graph import NoRoadRouteError
+
+        request.check_cancelled()
+        base_parser = StreetPPOSolver(self.cache_dir / "_placeholder.safetensors")
+        context = StreetBaseSolver.parse_data(base_parser, data, request)
+        graph = context.graph
+
+        budget_s = float(request.budget_min) * 60.0
+        if not pair_feasible(graph, request.start, request.end, request.start_minute, budget_s):
+            raise NoRoadRouteError(
+                f"No feasible road route from {request.start} to {request.end} "
+                f"within {request.budget_min:.1f} min"
+            )
+
+        slot, std_path, budget_path, candidates = self._resolve_checkpoint_paths(
+            request.start, request.end, request.start_minute, float(request.budget_min)
+        )
+        train_seconds = 0.0
+        existing = next((p for p in candidates if p.is_file()), None)
+        if existing is not None:
+            ckpt_path = existing
+            source = "cached"
+        elif not self.allow_train:
+            row = lookup_pairwise_stats(
+                request.start, request.end, request.start_minute, jsonl_path=self.jsonl_path
+            )
+            stats_note = ""
+            if row and row.get("status") == "ok":
+                stats_note = (
+                    f" Precomputed dataset ({slot}): direct {row['direct_min']:.1f} min, "
+                    f"min–max {row['min_min']:.1f}–{row['max_min']:.1f} min, "
+                    f"avg score {row['mean_score']:.1f}."
+                )
+            hhmm_rep = SLOT_REP_TIME[slot]
+            raise ValueError(
+                f"No pre-generated Pairwise PPO checkpoint found at {std_path.name} "
+                f"(on-demand GPU training is disabled).{stats_note} "
+                f"Generate it offline with: python scripts/ppo_pairwise_gpu_train.py "
+                f"--pairs {request.start}:{request.end} --times {hhmm_rep} "
+                f"--save-checkpoints checkpoints/pairwise"
+            )
+        else:
+            ckpt_path = std_path if abs(float(request.budget_min) - 120.0) < 1e-6 else budget_path
+            source = "trained_on_demand"
+            dev = resolve_device(self.device)
+            if dev.type == "cuda":
+                torch.backends.cuda.matmul.allow_tf32 = True
+                torch.backends.cudnn.allow_tf32 = True
+            t0 = time.perf_counter()
+            gpu_graph = GPUGraphData(graph, dev)
+            hhmm = f"{(int(request.start_minute) // 60) % 24:02d}:{int(request.start_minute) % 60:02d}"
+            train_pairs_gpu(
+                gpu_graph,
+                [(request.start, request.end, hhmm)],
+                episodes=self.episodes,
+                episodes_per_update=self.episodes_per_update,
+                budget_s=budget_s,
+                max_steps=self.max_steps,
+                hidden=self.hidden,
+                base_seed=int(request.seed),
+                save_checkpoint_paths=[ckpt_path],
+                cancelled=request.cancelled,
+            )
+            train_seconds = round(time.perf_counter() - t0, 2)
+
+        request.check_cancelled()
+        loaded_model = load_street_checkpoint(ckpt_path, device="cpu")
+        snap = StreetPPOSolver(
+            ckpt_path,
+            model=loaded_model,
+            num_rollouts=self.num_rollouts,
+        ).solve_snapshot(request, context=context)
+
+        try:
+            rel_ckpt = str(ckpt_path.resolve().relative_to(_REPO_ROOT.resolve())).replace("\\", "/")
+        except ValueError:
+            rel_ckpt = str(ckpt_path)
+
+        snap["pairwise_stats"] = {
+            "slot": slot,
+            "source": source,
+            "checkpoint": rel_ckpt,
+            "train_seconds": train_seconds,
+            "episodes": self.episodes if source == "trained_on_demand" else None,
+            "jsonl_row": lookup_pairwise_stats(
+                request.start, request.end, request.start_minute, jsonl_path=self.jsonl_path
+            ),
+        }
+        return snap

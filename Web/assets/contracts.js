@@ -4,7 +4,7 @@
  * This module is imported by JSDoc only. It adds no runtime request or build
  * dependency; Python validates inputs and supplies these payloads over HTTP.
  *
- * @typedef {"dijkstra" | "alns" | "vns" | "aco" | "ppo"} AlgorithmName
+ * @typedef {"dijkstra" | "alns" | "vns" | "aco" | "ppo" | "ppo_pairwise"} AlgorithmName
  *
  * @typedef {Object} SearchParameters
  * @property {AlgorithmName} algorithm - Selected solver.

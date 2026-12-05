@@ -11,7 +11,7 @@ from typing import Literal, TypeAlias
 from typing_extensions import NotRequired, TypeAliasType, TypedDict
 
 AlgorithmName: TypeAlias = Literal[
-    "alns", "vns", "aco", "dijkstra", "ppo"
+    "alns", "vns", "aco", "dijkstra", "ppo", "ppo_pairwise"
 ]
 RunStatus: TypeAlias = Literal["running", "result", "error", "stopped"]
 GraphStatus: TypeAlias = Literal["loading", "ready", "error"]
@@ -48,6 +48,17 @@ class RoadInstruction(TypedDict):
     coordinates: list[Coordinate]
 
 
+class PairwiseStats(TypedDict):
+    """Metadata and precomputed Option C stats attached to pairwise PPO routes."""
+
+    slot: str
+    source: Literal["cached", "trained_on_demand"]
+    checkpoint: str
+    train_seconds: float
+    episodes: int | None
+    jsonl_row: JSONObject | None
+
+
 class RouteSnapshot(RouteReference):
     """Serialized road route and its measured values.
 
@@ -69,6 +80,7 @@ class RouteSnapshot(RouteReference):
     narrow_m: float
     unknown_width_m: float
     instructions: list[RoadInstruction]
+    pairwise_stats: NotRequired[PairwiseStats | None]
 
 
 class SearchParameters(TypedDict):

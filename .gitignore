@@ -5,6 +5,7 @@ data/interim/
 data/processed/
 data/cache/
 *.zip
+*.safetensors
 *.csv
 !src/**/*.csv
 # Báo cáo nhỏ, không chứa dữ liệu cá nhân → được commit để chia sẻ giữa các chặng

@@ -66,11 +66,13 @@
               <option value="vns">VNS — variable neighbourhood search</option>
               <option value="aco">ACO — ant colony optimisation</option>
               <option value="ppo">PPO — reduced road edges</option>
+              <option value="ppo_pairwise">Pairwise PPO — specialist per (O, D, slot)</option>
             </select></label
           >
           <p id="algorithm-objective" class="algorithm-objective">
             Collect unique POIs within a time budget.
           </p>
+          <p id="pairwise-preview" class="pairwise-stats" hidden></p>
           <div class="input-row">
             <label for="departure">Departure<input id="departure" name="departure" type="time" value="08:00" required /></label>
             <label for="budget_min">Time budget <span class="unit">min</span>
@@ -134,6 +136,7 @@
         <h2 id="guide-title" tabindex="-1">Your route</h2>
         <p id="guide-endpoints"></p>
         <p id="guide-context"></p>
+        <p id="guide-pairwise" class="pairwise-stats" hidden></p>
         <dl class="guide-summary">
           <div>
             <dt>Estimated time</dt>

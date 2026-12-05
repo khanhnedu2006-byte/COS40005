@@ -194,8 +194,13 @@ def test_train_pairs_gpu_and_cli_resume(gpu_graph: GPUGraphData, tmp_path: Path)
         if row["n_success"] > 0:
             assert row["status"] == "ok"
             assert row["direct_min"] - 1e-3 <= row["min_min"] <= row["max_min"] <= 120.0 + 1e-3
-    assert (tmp_path / "ckpts" / "P001_P010_0800.zip").exists()
-    assert (tmp_path / "ckpts" / "P001_P002_1430.zip").exists()
+    st1 = tmp_path / "ckpts" / "P001_P010_0800.safetensors"
+    st2 = tmp_path / "ckpts" / "P001_P002_1430.safetensors"
+    assert st1.exists() and st2.exists()
+    from busroute.routing.ppo_pairwise_gpu import load_street_policy_safetensors
+
+    loaded = load_street_policy_safetensors(st1, device="cpu")
+    assert loaded.policy.hidden_dim == 32
 
     # Verify CLI resume on JSONL.
     cli_path = Path(__file__).resolve().parents[1] / "scripts" / "ppo_pairwise_gpu_train.py"
@@ -221,3 +226,67 @@ def test_train_pairs_gpu_and_cli_resume(gpu_graph: GPUGraphData, tmp_path: Path)
     cli.main(argv)
     lines2 = out.read_text(encoding="utf-8").splitlines()
     assert len(lines2) == 2
+
+
+def test_pairwise_solver_cache_and_web_api(tmp_path: Path) -> None:
+    """PairwisePPOSolver trains on-demand, caches checkpoint, and /api/pairwise-stats serves JSONL rows."""
+    from fastapi.testclient import TestClient
+
+    from Web.app import create_app
+    from busroute.routing.base import RoadDatasetSpec, RouteRequest
+    from busroute.routing.ppo_env import BASE_DIR, REDUCED_DIR, WIDTHS_FILE
+    from busroute.routing.ppo_pairwise_gpu import (
+        PAIRWISE_JSONL_PATH,
+        PairwisePPOSolver,
+        lookup_pairwise_stats,
+    )
+    from busroute.routing.road_graph import configured_points
+
+    data = RoadDatasetSpec.from_raw(
+        BASE_DIR / "nodes_base.parquet",
+        BASE_DIR / "edges_base.parquet",
+        WIDTHS_FILE,
+        configured_points(),
+        reduced_dir=REDUCED_DIR,
+        use_reduced=True,
+    )
+    req = RouteRequest.from_departure("P001", "P010", 120.0, departure="08:15", seed=0)
+    cache_dir = tmp_path / "pairwise_cache"
+
+    # Default solver never trains on-demand when no pre-generated checkpoint exists.
+    strict_solver = PairwisePPOSolver(cache_dir=cache_dir, num_rollouts=2)
+    with pytest.raises(ValueError, match="on-demand GPU training is disabled"):
+        strict_solver.solve_snapshot(req, data=data)
+
+    # Pre-generate one checkpoint offline, then verify default solver loads it cleanly (CPU-only).
+    trainer_solver = PairwisePPOSolver(
+        cache_dir=cache_dir,
+        allow_train=True,
+        episodes=8,
+        episodes_per_update=4,
+        hidden=32,
+        num_rollouts=2,
+    )
+    snap1 = trainer_solver.solve_snapshot(req, data=data)
+    assert snap1["route"][0] == "P001" and snap1["route"][-1] == "P010"
+    assert snap1["duration_min"] <= 120.0 + 1e-3
+    assert snap1["pairwise_stats"]["source"] == "trained_on_demand"
+    assert snap1["pairwise_stats"]["slot"] == "morning"
+    assert Path(snap1["pairwise_stats"]["checkpoint"]).is_file()
+
+    # Default solver now serves the pre-generated checkpoint with zero training.
+    snap2 = strict_solver.solve_snapshot(req, data=data)
+    assert snap2["pairwise_stats"]["source"] == "cached"
+    assert snap2["pairwise_stats"]["train_seconds"] == 0.0
+
+    # Verify /api/pairwise-stats endpoint serves precomputed Option C JSONL row.
+    if PAIRWISE_JSONL_PATH.is_file():
+        row = lookup_pairwise_stats("P001", "P010", 8 * 60 + 15)
+        assert row is not None and row["slot"] == "morning"
+        with TestClient(create_app()) as client:
+            resp = client.get("/api/pairwise-stats", params={"start": "P001", "end": "P010", "departure": "08:15"})
+            assert resp.status_code == 200
+            payload = resp.json()
+            assert payload["slot"] == "morning"
+            assert payload["stats"]["start"] == "P001"
+            assert payload["stats"]["end"] == "P010"

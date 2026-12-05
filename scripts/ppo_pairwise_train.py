@@ -55,7 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--workers", type=int, default=1, help="Số tiến trình CPU song song.")
     ap.add_argument("--device", default="auto", help="auto|cpu|cuda cho pha cập nhật (fork + workers>1 => cpu).")
     ap.add_argument("--include-hubs", action="store_true", help="Tính cả hub khi tạo danh sách cặp.")
-    ap.add_argument("--init-checkpoint", default=None, help="Khởi động ấm từ checkpoint .zip.")
+    ap.add_argument("--init-checkpoint", default=None, help="Khởi động ấm từ checkpoint .safetensors.")
     ap.add_argument("--save-checkpoints", default=None, help="Thư mục lưu checkpoint từng cặp (mặc định: không lưu).")
     ap.add_argument("--save-times", action="store_true", help="Lưu cả danh sách thời gian mọi episode vào JSONL.")
     ap.add_argument("--limit", type=int, default=0, help="Chỉ chạy N job đầu tiên (0 = tất cả).")
@@ -107,7 +107,7 @@ def _run_job(job: tuple[str, str, str]) -> dict[str, Any]:
     cfg = _CFG
     ckpt = None
     if cfg["save_checkpoints"]:
-        ckpt = Path(cfg["save_checkpoints"]) / f"{start}_{end}_{hhmm.replace(':', '')}.zip"
+        ckpt = Path(cfg["save_checkpoints"]) / f"{start}_{end}_{hhmm.replace(':', '')}.safetensors"
     res = train_pair(
         _GRAPH,
         start,

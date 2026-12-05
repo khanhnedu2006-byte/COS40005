@@ -481,6 +481,23 @@ def create_app(
             "status": status(),
         }
 
+    @app.get("/api/pairwise-stats")
+    def pairwise_stats(start: str, end: str, departure: str = "08:00") -> JSONObject:
+        """Return precomputed Option C pairwise PPO stats for ``(start, end, departure)``."""
+        from busroute.routing.ppo_pairwise_gpu import lookup_pairwise_stats
+        from busroute.utils.timeslots import slot_of, to_minutes
+
+        try:
+            minute = to_minutes(departure)
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(422, "Departure must be a valid HH:MM time") from exc
+        if not 0 <= minute < 1440:
+            raise HTTPException(422, "Departure must be a valid HH:MM time")
+        return {
+            "slot": slot_of(minute),
+            "stats": cast(JSONObject | None, lookup_pairwise_stats(start, end, minute)),
+        }
+
     @app.post("/api/geometry")
     def geometry(body: GeometryRequest) -> GeometryPayload:
         """Resolve a bounded batch of directed road geometries off the API loop.

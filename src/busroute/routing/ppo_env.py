@@ -114,6 +114,11 @@ class GraphData:
         self.indptr = np.r_[0, np.cumsum(np.bincount(self.src, minlength=self.n))]
         self.max_degree = int(np.diff(self.indptr).max())
         self.coords = nodes[["lon", "lat"]].to_numpy()
+        self.orig_node_idx: np.ndarray = (
+            nodes["orig_node_idx"].to_numpy(np.int64)
+            if "orig_node_idx" in nodes.columns
+            else np.arange(self.n, dtype=np.int64)
+        )
 
         # Bề rộng mặt đường và nhãn hiển thị từng cạnh (khớp quy tắc của RoadGraph).
         def width_of(name: object) -> float:

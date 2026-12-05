@@ -71,6 +71,7 @@ class StreetContext:
 
     graph: GraphData
     orig_coords: np.ndarray | None = None
+    edge_geometries: dict[tuple[int, int], bytes] | None = None
 
 
 class StreetBaseSolver(BaseRouteSolver[StreetContext, EdgeWalk]):
@@ -94,7 +95,12 @@ class StreetBaseSolver(BaseRouteSolver[StreetContext, EdgeWalk]):
         widths = road_widths(data.widths_path)
         params = json.loads(Path(PARAMS_FILE).read_text(encoding="utf-8"))
         graph = GraphData(nodes_df, edges_df, list(data.points), params, widths=widths)
-        return StreetContext(graph=graph, orig_coords=orig_coords)
+        from busroute.graph.edge_geometry import DEFAULT_GEOMETRY_FILE, load_edge_geometries
+
+        sidecar = Path(data.nodes_path).resolve().parent / "edge_geometries.parquet"
+        geom_path = sidecar if sidecar.is_file() else (DEFAULT_GEOMETRY_FILE if orig_coords is not None else None)
+        edge_geoms = load_edge_geometries(geom_path) if geom_path is not None and geom_path.is_file() else None
+        return StreetContext(graph=graph, orig_coords=orig_coords, edge_geometries=edge_geoms)
 
     def format_output(
         self, context: StreetContext, result: EdgeWalk, request: RouteRequest
@@ -106,6 +112,7 @@ class StreetBaseSolver(BaseRouteSolver[StreetContext, EdgeWalk]):
             request.start,
             request.end,
             orig_coords=context.orig_coords,
+            edge_geometries=context.edge_geometries,
         )
         return RouteOutput.from_snapshot(snap)
 
@@ -195,8 +202,11 @@ class StreetBaseSolver(BaseRouteSolver[StreetContext, EdgeWalk]):
         end: str,
         *,
         orig_coords: np.ndarray | None = None,
+        edge_geometries: dict[tuple[int, int], bytes] | None = None,
     ) -> dict[str, Any]:
         """Chuyển ``EdgeWalk`` sang dictionary ``RouteSnapshot`` dùng chung."""
+        from busroute.graph.edge_geometry import expand_edge_polyline
+
         start_node = walk.nodes[0]
         step_coords: list[list[float]] = [
             [float(graph.coords[start_node, 0]), float(graph.coords[start_node, 1])]
@@ -204,24 +214,31 @@ class StreetBaseSolver(BaseRouteSolver[StreetContext, EdgeWalk]):
         geom_coords: list[list[float]] = [
             [float(graph.coords[start_node, 0]), float(graph.coords[start_node, 1])]
         ]
+        edge_polylines: list[list[list[float]]] = []
         details: list[tuple[float, float | None, str]] = []
         route_ids: list[str] = [start]
+        orig_idx = getattr(graph, "orig_node_idx", None)
 
         for edge in walk.edges:
+            from_node = int(graph.src[edge])
             to_node = int(graph.dst[edge])
+            start_lonlat = [float(graph.coords[from_node, 0]), float(graph.coords[from_node, 1])]
             end_lonlat = [float(graph.coords[to_node, 0]), float(graph.coords[to_node, 1])]
             step_coords.append(end_lonlat)
             via_raw = graph.via_nodes[edge] if hasattr(graph, "via_nodes") else ""
-            if orig_coords is not None and via_raw:
-                for token in via_raw.split(";"):
-                    if not token:
-                        continue
-                    vid = int(token)
-                    if 0 <= vid < len(orig_coords) and np.all(np.isfinite(orig_coords[vid])):
-                        geom_coords.append(
-                            [float(orig_coords[vid, 0]), float(orig_coords[vid, 1])]
-                        )
-            geom_coords.append(end_lonlat)
+            orig_u = int(orig_idx[from_node]) if orig_idx is not None else from_node
+            orig_v = int(orig_idx[to_node]) if orig_idx is not None else to_node
+            poly = expand_edge_polyline(
+                orig_u,
+                orig_v,
+                via_raw,
+                start_lonlat,
+                end_lonlat,
+                orig_coords,
+                edge_geometries,
+            )
+            edge_polylines.append(poly)
+            geom_coords.extend(poly[1:])
             w = float(graph.width[edge])
             details.append(
                 (
@@ -257,7 +274,9 @@ class StreetBaseSolver(BaseRouteSolver[StreetContext, EdgeWalk]):
             "geometry": {"type": "LineString", "coordinates": geom_coords},
             "narrow_m": float(walk.narrow_m),
             "unknown_width_m": float(walk.unknown_width_m),
-            "instructions": road_instructions(step_coords, details, scale),
+            "instructions": road_instructions(
+                step_coords, details, scale, edge_polylines=edge_polylines
+            ),
         }
 
     @staticmethod

@@ -491,8 +491,28 @@ def train(
     if dev.type != "cpu":
         model.policy.to("cpu")  # checkpoint luôn nạp được bằng device="cpu"
     if checkpoint is not None:
-        Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
-        model.save(checkpoint)
+        ckpt_p = Path(checkpoint)
+        ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+        if ckpt_p.suffix.lower() == ".safetensors":
+            from busroute.routing.ppo_env import EDGE_FEATURES
+            from busroute.routing.ppo_pairwise_gpu import save_street_policy_safetensors
+
+            save_street_policy_safetensors(
+                model.policy.state_dict(),
+                ckpt_p,
+                num_edges=graph.max_degree,
+                edge_features=getattr(model.policy, "edge_features", EDGE_FEATURES),
+                global_features=getattr(model.policy, "global_features", GLOBAL_FEATURES),
+                hidden_dim=getattr(model.policy, "hidden_dim", hidden),
+                extra_metadata={
+                    "start": start,
+                    "end": end,
+                    "slot": slot_of(start_minute),
+                    "episodes": str(done_eps),
+                },
+            )
+        else:
+            model.save(ckpt_p)
     return model
 
 
@@ -575,7 +595,9 @@ def train_pair(
     train_env_kwargs["max_episode_steps"] = max_steps
     env = BusRouteEnv(graph, **train_env_kwargs)
     if init_checkpoint is not None:
-        model = MaskablePPO.load(str(init_checkpoint), device=dev)
+        from busroute.routing.ppo_pairwise_gpu import load_street_checkpoint
+
+        model = load_street_checkpoint(init_checkpoint, device=dev)
         for group in model.policy.optimizer.param_groups:
             group["lr"] = learning_rate
     else:
@@ -635,8 +657,28 @@ def train_pair(
     if dev.type != "cpu":
         model.policy.to("cpu")
     if checkpoint is not None:
-        Path(checkpoint).parent.mkdir(parents=True, exist_ok=True)
-        model.save(checkpoint)
+        ckpt_p = Path(checkpoint)
+        ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+        if ckpt_p.suffix.lower() == ".safetensors":
+            from busroute.routing.ppo_env import EDGE_FEATURES
+            from busroute.routing.ppo_pairwise_gpu import save_street_policy_safetensors
+
+            save_street_policy_safetensors(
+                model.policy.state_dict(),
+                ckpt_p,
+                num_edges=graph.max_degree,
+                edge_features=getattr(model.policy, "edge_features", EDGE_FEATURES),
+                global_features=getattr(model.policy, "global_features", GLOBAL_FEATURES),
+                hidden_dim=getattr(model.policy, "hidden_dim", hidden),
+                extra_metadata={
+                    "start": start,
+                    "end": end,
+                    "slot": slot_of(start_minute),
+                    "episodes": str(done_eps),
+                },
+            )
+        else:
+            model.save(ckpt_p)
     return {
         "status": "ok" if travel else "no_success",
         "start": start,
@@ -970,7 +1012,12 @@ class StreetPPOSolver(StreetBaseSolver):
         if model is None:
             if not self.checkpoint.is_file():
                 raise FileNotFoundError(f"PPO checkpoint not found: {self.checkpoint}")
-            model = MaskablePPO.load(self.checkpoint, device="cpu")
+            if self.checkpoint.suffix.lower() == ".safetensors":
+                from busroute.routing.ppo_pairwise_gpu import load_street_policy_safetensors
+
+                model = load_street_policy_safetensors(self.checkpoint, device="cpu")
+            else:
+                model = MaskablePPO.load(self.checkpoint, device="cpu")
         ckpt_edge_features = infer_edge_features(model, graph.max_degree)
 
         env = BusRouteEnv(

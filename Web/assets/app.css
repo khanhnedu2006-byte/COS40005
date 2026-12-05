@@ -713,3 +713,14 @@ label {
   color: #724b0b;
 }
 #road-selected { font-weight: 600; color: var(--ink); }
+
+.pairwise-stats {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(22, 50, 79, 0.06);
+  border-left: 3px solid var(--blue, #1f5c99);
+  color: var(--ink, #16324f);
+  font-size: 11px;
+  line-height: 1.45;
+}

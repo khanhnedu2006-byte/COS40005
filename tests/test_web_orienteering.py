@@ -179,6 +179,7 @@ def test_bootstrap_snapping_defaults_assets_and_solver_contract(client):
         "aco",
         "dijkstra",
         "ppo",
+        "ppo_pairwise",
     }
     assert "distance_km" in schema["RouteSnapshot"]["required"]
     assert "instructions" in schema["RouteSnapshot"]["required"]
@@ -222,6 +223,7 @@ def test_final_only_browser_shell(client):
     assert "option.disabled = point.routing_available === false" in script
     assert '<option value="aco">' in html
     assert '<option value="ppo">' in html
+    assert '<option value="ppo_pairwise">' in html
     assert 'id="checkpoint"' in html
     assert 'value="checkpoints/ppo_reduced.zip"' in html
 

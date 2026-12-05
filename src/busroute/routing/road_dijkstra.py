@@ -56,30 +56,43 @@ def road_instructions(
     coords: Sequence[Sequence[float]],
     details: Iterable[tuple[float, float | None, str]],
     scale: NDArray[np.float64],
+    *,
+    edge_polylines: Sequence[Sequence[Sequence[float]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Group road edges and estimate turn directions from node chords.
+    """Group road edges and estimate turn directions from road geometry.
 
     Args:
         coords: Longitude/latitude points, one more than the edge-detail count.
         details: Per-edge tuples of length in metres, optional width in metres,
             and display road name. Consecutive equal names form one instruction.
         scale: Two-axis longitude/latitude-to-metre scale, shape (2,).
+        edge_polylines: Optional per-edge curved polylines ``[[lon, lat], ...]``;
+            when supplied, instruction coordinates and turn tangents use them.
 
     Returns:
         JSON instruction dictionaries with action, road, distance_m, turn
-        coordinate and the road group's coordinates. Directions are estimates
-        because base-table edges contain node chords rather than road curves.
+        coordinate and the road group's coordinates.
     """
     steps: list[dict[str, Any]] = []
     for index, (length, _width, name) in enumerate(details):
+        poly = (
+            [list(pt) for pt in edge_polylines[index]]
+            if edge_polylines is not None and len(edge_polylines[index]) >= 2
+            else [list(coords[index]), list(coords[index + 1])]
+        )
         if steps and steps[-1]["road"] == name:
             steps[-1]["distance_m"] += length
-            steps[-1]["coordinates"].append(coords[index + 1])
+            steps[-1]["coordinates"].extend(poly[1:])
             continue
         action = "Start on" if index == 0 else "Continue onto"
         if index:
-            incoming = (np.asarray(coords[index]) - coords[index - 1]) * scale
-            outgoing = (np.asarray(coords[index + 1]) - coords[index]) * scale
+            prev_poly = (
+                edge_polylines[index - 1]
+                if edge_polylines is not None and len(edge_polylines[index - 1]) >= 2
+                else (coords[index - 1], coords[index])
+            )
+            incoming = (np.asarray(prev_poly[-1]) - np.asarray(prev_poly[-2])) * scale
+            outgoing = (np.asarray(poly[1]) - np.asarray(poly[0])) * scale
             if np.linalg.norm(incoming) > 1 and np.linalg.norm(outgoing) > 1:
                 cross = incoming[0] * outgoing[1] - incoming[1] * outgoing[0]
                 angle = math.degrees(
@@ -96,8 +109,8 @@ def road_instructions(
                 "action": action,
                 "road": name,
                 "distance_m": length,
-                "coordinate": coords[index],
-                "coordinates": [coords[index], coords[index + 1]],
+                "coordinate": poly[0],
+                "coordinates": poly,
             }
         )
     return steps
@@ -172,6 +185,10 @@ def find_route(
         from busroute.routing.ppo_train import StreetPPOSolver
 
         return cast("RouteSnapshot", StreetPPOSolver(checkpoint).solve_snapshot(request, data=data))
+    if algorithm == "ppo_pairwise":
+        from busroute.routing.ppo_pairwise_gpu import PairwisePPOSolver
+
+        return cast("RouteSnapshot", PairwisePPOSolver().solve_snapshot(request, data=data))
     solver_cls = POI_SOLVERS.get(algorithm)
     if solver_cls is None:
         raise ValueError(f"Unsupported algorithm: {algorithm}")
