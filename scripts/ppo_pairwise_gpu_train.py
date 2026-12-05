@@ -5,8 +5,12 @@ specialists simultaneously on GPU, writing resumable JSONL rows with the exact
 same schema as ``scripts/ppo_pairwise_train.py``.
 
 Examples:
-    python scripts/ppo_pairwise_gpu_train.py --pairs all --jobs-per-batch 32 --out results/ppo_pairwise.jsonl
-    python scripts/ppo_pairwise_gpu_train.py --pairs all --limit 32 --jobs-per-batch 32 --out results/ppo_pairwise.jsonl
+    python scripts/ppo_pairwise_gpu_train.py --pairs all --jobs-per-batch 64
+    python scripts/ppo_pairwise_gpu_train.py --pairs all --limit 64 --jobs-per-batch 64   # đo tốc độ
+    python scripts/ppo_pairwise_gpu_train.py --pairs all --sample 100 --seeds 0,1,2          # kiểm tra độ ổn định
+
+Kết quả chính của mỗi job là ``greedy_*`` (policy đã train chạy tất định), không phải
+thống kê các episode lúc train.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,7 +40,7 @@ from busroute.routing.ppo_train import (  # noqa: E402
 from busroute.utils.timeslots import slot_of, to_minutes  # noqa: E402
 
 DEFAULT_TIMES = "08:00,11:15,14:30,17:45,20:30"
-DEFAULT_OUT = ROOT / "results" / "ppo_pairwise.jsonl"
+DEFAULT_OUT = ROOT / "results" / "ppo_pairwise_v2.jsonl"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -60,14 +65,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--init-checkpoint", default=None, help="Warm-start all jobs from a .safetensors checkpoint.")
     ap.add_argument("--save-checkpoints", default=None, help="Directory to export per-job .safetensors checkpoints.")
     ap.add_argument("--save-times", action="store_true", help="Include all episode travel_times_min in JSONL.")
+    ap.add_argument("--save-routes", action="store_true", help="Include the greedy node route in JSONL.")
     ap.add_argument("--limit", type=int, default=0, help="Run only the first N pending jobs (0 = all).")
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--sample", type=int, default=0,
+        help="Pick N random (O, D, time) jobs (fixed RNG) instead of all; same jobs for every seed.",
+    )
+    ap.add_argument("--seeds", default="0", help="Comma-separated training seeds, e.g. 0,1,2.")
     ap.add_argument("--out", default=str(DEFAULT_OUT), help="Output JSONL path (resumable).")
     return ap
 
 
-def job_key(start: str, end: str, hhmm: str) -> str:
-    return f"{start}|{end}|{hhmm}"
+def job_key(start: str, end: str, hhmm: str, seed: int = 0) -> str:
+    return f"{start}|{end}|{hhmm}|{seed}"
 
 
 def select_pairs(graph: GraphData, spec: str, include_hubs: bool) -> list[tuple[str, str]]:
@@ -94,7 +104,7 @@ def load_done(path: Path) -> set[str]:
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            done.add(job_key(row["start"], row["end"], row["time"]))
+            done.add(job_key(row["start"], row["end"], row["time"], int(row.get("seed", 0))))
     return done
 
 
@@ -117,14 +127,21 @@ def main(argv: list[str] | None = None) -> None:
 
     budget_s = args.budget_min * 60.0
     times = [t.strip() for t in args.times.split(",") if t.strip()]
+    seeds = [int(x) for x in args.seeds.split(",") if x.strip()]
     done = load_done(out)
-    jobs: list[tuple[str, str, str]] = []
+    jobs: list[tuple[str, str, str, int]] = []
     skipped_infeasible = 0
 
+    candidates = [(a, b, hhmm) for a, b in select_pairs(graph, args.pairs, args.include_hubs) for hhmm in times]
+    if args.sample and args.sample < len(candidates):
+        rng = np.random.default_rng(12345)
+        pick = sorted(rng.choice(len(candidates), size=args.sample, replace=False).tolist())
+        candidates = [candidates[i] for i in pick]
+
     with out.open("a", encoding="utf-8") as fh:
-        for a, b in select_pairs(graph, args.pairs, args.include_hubs):
-            for hhmm in times:
-                key = job_key(a, b, hhmm)
+        for seed in seeds:
+            for a, b, hhmm in candidates:
+                key = job_key(a, b, hhmm, seed)
                 if key in done:
                     continue
                 minute = to_minutes(hhmm)
@@ -139,12 +156,13 @@ def main(argv: list[str] | None = None) -> None:
                                 "time": hhmm,
                                 "slot": slot_of(minute),
                                 "direct_min": pair_direct_minutes(graph, a, b, minute),
+                                "seed": seed,
                             }
                         )
                         + "\n"
                     )
                     continue
-                jobs.append((a, b, hhmm))
+                jobs.append((a, b, hhmm, seed))
         fh.flush()
         if args.limit:
             jobs = jobs[: args.limit]
@@ -158,8 +176,13 @@ def main(argv: list[str] | None = None) -> None:
 
         t0 = time.perf_counter()
         completed = 0
-        for start_idx in range(0, len(jobs), args.jobs_per_batch):
-            chunk = jobs[start_idx : start_idx + args.jobs_per_batch]
+        # Mỗi lô chỉ chứa job cùng seed (seed là tham số của cả lô).
+        chunks = []
+        for seed in seeds:
+            same = [j for j in jobs if j[3] == seed]
+            chunks += [same[i : i + args.jobs_per_batch] for i in range(0, len(same), args.jobs_per_batch)]
+        for chunk_full in chunks:
+            chunk = [(a, b, hhmm) for a, b, hhmm, _ in chunk_full]
             t_chunk = time.perf_counter()
             rows = train_pairs_gpu(
                 gpu_graph,
@@ -169,10 +192,11 @@ def main(argv: list[str] | None = None) -> None:
                 budget_s=budget_s,
                 max_steps=args.max_steps,
                 hidden=args.hidden,
-                base_seed=args.seed,
+                base_seed=chunk_full[0][3],
                 init_checkpoint=args.init_checkpoint,
                 save_checkpoints_dir=args.save_checkpoints,
                 save_times=args.save_times,
+                save_routes=args.save_routes,
             )
             chunk_s = time.perf_counter() - t_chunk
             for row in rows:
@@ -181,16 +205,12 @@ def main(argv: list[str] | None = None) -> None:
             completed += len(rows)
             avg_s = (time.perf_counter() - t0) / completed
             eta_h = avg_s * (len(jobs) - completed) / 3600.0
-            ok_cnt = sum(1 for r in rows if r["status"] == "ok")
-            mean_min = [r["mean_min"] for r in rows if r["mean_min"] is not None]
-            sample = rows[-1]
+            g_ok = [r for r in rows if r["greedy_success"]]
+            g_score = float(np.mean([r["greedy_score"] for r in g_ok])) if g_ok else 0.0
+            g_forced = sum(1 for r in rows if r["greedy_forced_steps"] > 0)
             print(
-                f"[{completed}/{len(jobs)}] batch={len(rows)} ok={ok_cnt}/{len(rows)} "
-                f"last={sample['start']}->{sample['end']}@{sample['time']} "
-                f"min={sample['min_min']:.1f} max={sample['max_min']:.1f} "
-                f"batch_s={chunk_s:.1f}s ({chunk_s / len(rows):.2f}s/job, avg {avg_s:.2f}s/job, ETA {eta_h:.1f}h)"
-                if sample["min_min"] is not None
-                else f"[{completed}/{len(jobs)}] batch={len(rows)} ok={ok_cnt}/{len(rows)} "
+                f"[{completed}/{len(jobs)}] seed={chunk_full[0][3]} batch={len(rows)} "
+                f"greedy_ok={len(g_ok)}/{len(rows)} greedy_score={g_score:.1f} forced={g_forced} "
                 f"batch_s={chunk_s:.1f}s ({chunk_s / len(rows):.2f}s/job, avg {avg_s:.2f}s/job, ETA {eta_h:.1f}h)",
                 flush=True,
             )

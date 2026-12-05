@@ -39,12 +39,60 @@ from busroute.utils.timeslots import slot_of
 ROOT = Path(__file__).resolve().parents[3]
 BASE_DIR = ROOT / "data" / "stage1"
 REDUCED_DIR = ROOT / "data" / "stage1_reduced"
+FINAL_DIR = ROOT / "data" / "final"
 WIDTHS_FILE = ROOT / "data" / "final" / "duong_pho_clean.csv"
 
 # Ngưỡng bề rộng đường cho xe du lịch 45 chỗ (khớp với RoadGraph).
 NARROW_WIDTH_M = 5.5
 DEFAULT_WIDTH_M = 7.5
 MAX_WIDTH_NORM_M = 15.0
+
+# Bộ dataset mới (data/final): cấp đường thay cho bề rộng mét.
+SIZE_LEVELS = ("big", "medium", "small", "local")
+# Bề rộng đại diện (giữa ngưỡng của từng cấp) chỉ dùng làm đặc trưng quan sát.
+LEVEL_WIDTH_M = {"big": 15.0, "medium": 11.5, "small": 8.0, "local": 6.0}
+# Reward theo cấp đường (điểm / km): đường to cộng, đường bé trừ nặng.
+DEFAULT_LEVEL_REWARD_PER_KM = {"big": 0.1, "medium": 0.0, "small": -0.5, "local": -2.0}
+BAN_SLOTS = ("ban_noon", "ban_evening")
+# Thời gian "vô cực" cho cạnh bị cấm: hữu hạn để tensor không sinh NaN, đủ lớn để luôn bị che.
+BANNED_TIME_S = 1.0e7
+
+
+
+def _slot_change_tables() -> tuple[np.ndarray, list[str]]:
+    """Theo phút trong ngày: số phút tới lần đổi khung giờ kế tiếp và tên khung giờ đó."""
+    mins = np.zeros(1440, dtype=np.float64)
+    names = [""] * 1440
+    for m in range(1440):
+        now = slot_of(m)
+        for k in range(1, 1441):
+            nxt = slot_of((m + k) % 1440)
+            if nxt != now:
+                mins[m], names[m] = float(k), nxt
+                break
+    return mins, names
+
+
+MINS_TO_SLOT_CHANGE, NEXT_SLOT = _slot_change_tables()
+
+
+def back_with_ban(
+    graph: GraphData, target: int, clock_minute: int, sec_in_minute: float,
+    t: np.ndarray, to: np.ndarray, back: np.ndarray, margin: float,
+) -> np.ndarray:
+    """Thời gian về B dùng cho action mask, có tính lần đổi khung giờ sắp tới.
+
+    Nếu (đi cạnh + về B) kéo dài qua lúc đổi khung giờ (ví dụ vào giờ cấm vành đai, hoặc sang
+    khung giờ chậm hơn) thì lấy max(thời gian về B bây giờ, thời gian về B ở khung giờ kế tiếp).
+    Nhờ vậy xe không chui vào vành đai rồi bị kẹt khi giờ cấm bắt đầu.
+    """
+    secs_to_change = MINS_TO_SLOT_CHANGE[clock_minute] * 60.0 - sec_in_minute
+    cross = t + back * margin > secs_to_change
+    if not cross.any():
+        return back
+    back_next = graph.to_target(NEXT_SLOT[clock_minute], target)[to]
+    return np.where(cross, np.maximum(back, back_next), back)
+
 
 # Số đặc trưng cho mỗi cạnh ứng viên và số đặc trưng toàn cục (kích thước quan sát).
 LEGACY_EDGE_FEATURES = 13
@@ -120,22 +168,34 @@ class GraphData:
             else np.arange(self.n, dtype=np.int64)
         )
 
-        # Bề rộng mặt đường và nhãn hiển thị từng cạnh (khớp quy tắc của RoadGraph).
-        def width_of(name: object) -> float:
-            if not widths:
-                return float("nan")
-            values = {
-                widths[n]
-                for part in str(name or "").split(" | ")
-                if (n := normalize_road_name(part)) in widths
-            }
-            return next(iter(values)) if len(values) == 1 else float("nan")
-
-        if "road_name" in edges.columns:
-            self.width = edges.road_name.fillna("").map(width_of).to_numpy(np.float64)
+        # Cấp đường (0 big .. 3 local, -1 = không có) khi đồ thị lấy từ data/final.
+        self.has_levels = "size_level" in edges.columns
+        if self.has_levels:
+            level_idx = {name: i for i, name in enumerate(SIZE_LEVELS)}
+            self.level = edges.size_level.map(level_idx).fillna(-1).to_numpy(np.int64)
+            self.width = (
+                edges.size_level.map(LEVEL_WIDTH_M).astype(float).to_numpy(np.float64)
+            )
+            self.narrow = self.level == level_idx["local"]
         else:
-            self.width = np.full(len(edges), np.nan, dtype=np.float64)
-        self.narrow = np.isfinite(self.width) & (self.width < NARROW_WIDTH_M)
+            self.level = np.full(len(edges), -1, dtype=np.int64)
+
+            # Bề rộng mặt đường và nhãn hiển thị từng cạnh (khớp quy tắc của RoadGraph).
+            def width_of(name: object) -> float:
+                if not widths:
+                    return float("nan")
+                values = {
+                    widths[n]
+                    for part in str(name or "").split(" | ")
+                    if (n := normalize_road_name(part)) in widths
+                }
+                return next(iter(values)) if len(values) == 1 else float("nan")
+
+            if "road_name" in edges.columns:
+                self.width = edges.road_name.fillna("").map(width_of).to_numpy(np.float64)
+            else:
+                self.width = np.full(len(edges), np.nan, dtype=np.float64)
+            self.narrow = np.isfinite(self.width) & (self.width < NARROW_WIDTH_M)
 
         self.road_label: list[str] = []
         for row in edges.to_dict("records"):
@@ -150,20 +210,37 @@ class GraphData:
             self.road_label.append(label.strip().replace(" | ", " / "))
 
         # Thời gian (giây) của từng cạnh theo từng khung giờ.
-        classes = (
-            edges["road_class"]
-            if "road_class" in edges.columns
-            else pd.Series("residential", index=edges.index)
-        )
-        group = classes.map(lambda c: GROUP_OF.get(c, "local"))
-        self.time = {
-            s: self.length * group.map(params["s_per_m"][s]).to_numpy() for s in SLOTS
-        }
+        if all(f"time_{s}" in edges.columns for s in SLOTS):
+            # data/final đã có sẵn giây theo khung giờ; ring_deep bị cấm trong giờ cấm.
+            deep = (
+                edges["ring_deep"].to_numpy(np.int64) > 0
+                if "ring_deep" in edges.columns
+                else np.zeros(len(edges), dtype=bool)
+            )
+            self.time = {}
+            for s in SLOTS:
+                t = edges[f"time_{s}"].to_numpy(np.float64).copy()
+                if s in BAN_SLOTS:
+                    t[deep] = BANNED_TIME_S
+                self.time[s] = t
+        else:
+            classes = (
+                edges["road_class"]
+                if "road_class" in edges.columns
+                else pd.Series("residential", index=edges.index)
+            )
+            group = classes.map(lambda c: GROUP_OF.get(c, "local"))
+            self.time = {
+                s: self.length * group.map(params["s_per_m"][s]).to_numpy() for s in SLOTS
+            }
         # Ma trận ngược (cạnh song song lấy cạnh nhanh nhất) để chạy Dijkstra "về" một nút.
         self._rev = {}
         for s in SLOTS:
+            open_edge = self.time[s] < BANNED_TIME_S
             best = (
-                pd.DataFrame({"u": self.src, "v": self.dst, "t": self.time[s]})
+                pd.DataFrame(
+                    {"u": self.src[open_edge], "v": self.dst[open_edge], "t": self.time[s][open_edge]}
+                )
                 .groupby(["u", "v"], as_index=False)
                 .t.min()
             )
@@ -206,29 +283,30 @@ class GraphData:
     @classmethod
     def load(
         cls,
-        directory: Path = REDUCED_DIR,
+        directory: Path = FINAL_DIR,
         widths_path: Path | None = WIDTHS_FILE,
         *,
         full_graph: bool = False,
     ) -> GraphData:
-        """Nạp đồ thị đường (rút gọn hoặc đầy đủ 93k nút), tham số tốc độ và bề rộng đường.
+        """Nạp đồ thị đường: mặc định bộ ``data/final`` (road_nodes/road_edges/pois).
 
         Args:
-            directory: Thư mục chứa ``nodes_reduced.parquet`` và ``edges_reduced.parquet``.
-            widths_path: Đường dẫn CSV bề rộng đường (``duong_pho_clean.csv``); truyền
-                ``None`` hoặc đường dẫn không tồn tại để bỏ qua thông tin bề rộng.
+            directory: ``data/final`` (có ``road_edges.csv``) hoặc thư mục parquet rút gọn cũ.
+            widths_path: CSV bề rộng đường, chỉ dùng cho đồ thị parquet cũ.
             full_graph: Nếu ``True``, nạp đồ thị gốc ``data/stage1/{nodes,edges}_base.parquet``.
 
         Returns:
             Thực thể ``GraphData`` đã sẵn sàng dùng chung cho các môi trường.
-
-        Raises:
-            OSError: Khi thiếu tệp parquet hoặc tệp tham số tốc độ.
         """
+        directory = Path(directory)
+        if not full_graph and (directory / "road_edges.csv").exists():
+            return cls.load_final(directory)
         if full_graph:
             nodes = pd.read_parquet(BASE_DIR / "nodes_base.parquet")
             edges = pd.read_parquet(BASE_DIR / "edges_base.parquet")
         else:
+            if not (directory / "edges_reduced.parquet").exists():
+                directory = REDUCED_DIR
             nodes = pd.read_parquet(directory / "nodes_reduced.parquet")
             edges = pd.read_parquet(directory / "edges_reduced.parquet")
         params = json.loads(Path(PARAMS_FILE).read_text(encoding="utf-8"))
@@ -238,6 +316,41 @@ class GraphData:
             else None
         )
         return cls(nodes, edges, configured_points(), params, widths=widths)
+
+    @classmethod
+    def load_final(cls, directory: Path = FINAL_DIR) -> GraphData:
+        """Nạp bộ dataset RL mới: thời gian theo khung giờ, ``size_level``, ``ring_deep``.
+
+        Điểm POI lấy từ ``configs`` (tọa độ) và điểm số ghi đè theo ``pois.csv``.
+        """
+        directory = Path(directory)
+        nodes = pd.read_csv(directory / "road_nodes.csv", encoding="utf-8-sig")
+        edges = pd.read_csv(
+            directory / "road_edges.csv", encoding="utf-8-sig", dtype={"pois_passed": str}
+        )
+        node_pos = pd.Series(np.arange(len(nodes)), index=nodes.node_id.to_numpy())
+        nodes = pd.DataFrame(
+            {
+                "node_idx": np.arange(len(nodes)),
+                "lat": nodes.lat.to_numpy(),
+                "lon": nodes.lon.to_numpy(),
+                "orig_node_idx": nodes.node_id.to_numpy(),
+            }
+        )
+        edges = edges.assign(
+            from_idx=node_pos.loc[edges.from_node].to_numpy(),
+            to_idx=node_pos.loc[edges.to_node].to_numpy(),
+        )
+        points = configured_points()
+        pois_csv = directory / "pois.csv"
+        if pois_csv.exists():
+            scores = (
+                pd.read_csv(pois_csv, encoding="utf-8-sig").set_index("point_id").score.to_dict()
+            )
+            for p in points:
+                if p["kind"] == "poi" and p["id"] in scores:
+                    p["score"] = float(scores[p["id"]])
+        return cls(nodes, edges, points, params={}, widths=None)
 
     def node_label(self, node: int) -> str:
         """Trả về nhãn dễ đọc của một nút (ưu tiên tên POI, rồi tên hub, cuối cùng Node #id).
@@ -294,7 +407,8 @@ class GraphData:
                 raw = dijkstra(self._rev[slot], directed=True, indices=self._unique_poi_nodes)
                 if raw.ndim == 1:
                     raw = raw[np.newaxis, :]
-                table = np.ascontiguousarray(raw.T)
+                # float32 giống bản GPU để so khoảng cách (gần bằng nhau) cho kết quả y hệt.
+                table = np.ascontiguousarray(raw.T, dtype=np.float32)
             self._poi_dist_table[slot] = table
         return table
 
@@ -370,6 +484,8 @@ class BusRouteEnv(gym.Env):
         success_bonus: float = 1.0,
         fail_penalty: float = 5.0,
         safety_margin: float = 1.05,
+        gamma: float = 0.995,
+        level_reward_per_km: dict[str, float] | None = None,
     ) -> None:
         """Khởi tạo môi trường định tuyến từng cạnh cho xe du lịch 45 chỗ.
 
@@ -391,6 +507,8 @@ class BusRouteEnv(gym.Env):
             success_bonus: Điểm thưởng khi đến đích B trong ngân sách thời gian.
             fail_penalty: Điểm phạt khi quá hạn hoặc hết số step tối đa mà chưa tới B.
             safety_margin: Hệ số dự phòng thời gian về B trong action mask.
+            gamma: Hệ số chiết khấu của PPO, dùng cho shaping chuẩn ``gamma*Phi(s') - Phi(s)``.
+            level_reward_per_km: Reward mỗi km theo ``size_level`` (chỉ với data/final).
         """
         super().__init__()
         if edge_features not in (LEGACY_EDGE_FEATURES, EDGE_FEATURES):
@@ -413,6 +531,9 @@ class BusRouteEnv(gym.Env):
         self.unknown_width_penalty = unknown_width_penalty
         self.success_bonus = success_bonus
         self.fail_penalty, self.margin = fail_penalty, safety_margin
+        self.gamma = float(gamma)
+        coef = {**DEFAULT_LEVEL_REWARD_PER_KM, **(level_reward_per_km or {})}
+        self.level_coef = np.array([coef[name] for name in SIZE_LEVELS], dtype=np.float64)
 
         # Quan sát phẳng: K cạnh × edge_features + GLOBAL_FEATURES; hành động: chọn 1 trong K cạnh.
         size = self.K * self.edge_features + GLOBAL_FEATURES
@@ -460,6 +581,8 @@ class BusRouteEnv(gym.Env):
         super().reset(seed=seed)
         rng, g = self.np_random, self.g
         opt = options or {}
+        self.start_minute = int(opt.get("start_minute", rng.integers(6 * 60, 20 * 60)))
+        slot_start = slot_of(self.start_minute)
         if opt.get("start") is not None and opt.get("end") is not None:
             a, self.start_name = self._resolve_endpoint(opt["start"])
             b, self.end_name = self._resolve_endpoint(opt["end"])
@@ -476,7 +599,7 @@ class BusRouteEnv(gym.Env):
                     si, ei = (int(x) for x in rng.choice(len(candidates), size=2, replace=False))
                     an, aname = candidates[si]
                     bn, bname = candidates[ei]
-                    if an != bn and math.isfinite(float(g.to_target("morning", bn)[an])):
+                    if an != bn and math.isfinite(float(g.to_target(slot_start, bn)[an])):
                         chosen = (an, aname, bn, bname)
                         break
             if chosen is None:
@@ -485,15 +608,14 @@ class BusRouteEnv(gym.Env):
                     (an, aname, bn, bname)
                     for an, aname in pts
                     for bn, bname in pts
-                    if an != bn and math.isfinite(float(g.to_target("morning", bn)[an]))
+                    if an != bn and math.isfinite(float(g.to_target(slot_start, bn)[an]))
                 ]
                 if not pairs:
                     raise ValueError("Không tìm thấy cặp điểm đầu/cuối liên thông trên đồ thị")
                 chosen = pairs[int(rng.integers(len(pairs)))]
             a, self.start_name, b, self.end_name = chosen
 
-        self.start_minute = int(opt.get("start_minute", rng.integers(6 * 60, 20 * 60)))
-        self.slot0 = slot_of(self.start_minute)
+        self.slot0 = slot_start
         direct = float(g.to_target(self.slot0, b)[a])
         if "budget_s" in opt and opt["budget_s"] is not None:
             self.budget = float(opt["budget_s"])
@@ -508,6 +630,7 @@ class BusRouteEnv(gym.Env):
         self.cur, self.target, self.origin = a, b, a
         self.elapsed, self.steps, self.score = 0.0, 0, 0.0
         self.narrow_m, self.unknown_width_m = 0.0, 0.0
+        self.forced_steps = 0
         self.visited = {a}
         self._prev_node: int | None = None
         self._just_collected_poi: bool = False
@@ -571,11 +694,16 @@ class BusRouteEnv(gym.Env):
         t = g.time[slot][edges]
         to = g.dst[edges]
         back = g.to_target(slot, self.target)[to]
-        slack = self.budget - self.elapsed - t - back * self.margin
+        clock = (self.start_minute + int(self.elapsed // 60)) % 1440
+        back_mask = back_with_ban(
+            g, self.target, clock, self.elapsed - 60.0 * (self.elapsed // 60), t, to, back, self.margin
+        )
+        slack = self.budget - self.elapsed - t - back_mask * self.margin
         valid = slack >= 0
-        if len(edges) > 0 and not valid.any():  # không cạnh nào kịp: chỉ cho cạnh về B nhanh nhất
+        self._forced = bool(len(edges) > 0 and not valid.any())
+        if self._forced:  # không cạnh nào kịp: chỉ cho cạnh về B nhanh nhất
             valid = np.zeros(len(edges), dtype=bool)
-            valid[int(np.argmin(t + back))] = True
+            valid[int(np.argmin(t + back_mask))] = True
         return edges, t, to, back, valid
 
     def _observe(self) -> np.ndarray:
@@ -591,16 +719,17 @@ class BusRouteEnv(gym.Env):
         n = len(edges)
         remain = max(self.budget - self.elapsed, 0.0)
 
-        poi_table = g.poi_distance_table(self.slot0)
+        poi_table = g.poi_distance_table(slot)
         if len(self._active_rows) > 0 and n > 0:
             here_dists = poi_table[self.cur, self._active_rows]
             to_dists = poi_table[to][:, self._active_rows]
             here_poi = float(here_dists.min())
             nearest_to_idx = np.argmin(to_dists, axis=1)
             poi_to = to_dists[np.arange(n), nearest_to_idx]
-            nearest_poi_score_to = np.where(
-                np.isfinite(poi_to), self._active_scores[nearest_to_idx], 0.0
-            )
+            # Nhiều POI cách đều: lấy điểm cao nhất (tất định, khớp bản GPU).
+            tie = to_dists == poi_to[:, None]
+            tie_score = np.where(tie, self._active_scores[None, :], -np.inf).max(axis=1)
+            nearest_poi_score_to = np.where(np.isfinite(poi_to), tie_score, 0.0)
             score_scale = np.maximum(self._active_scores / 5.0, 0.25)
             here_cluster_pot = float((here_dists / score_scale).min())
             cluster_pot_to = (to_dists / score_scale[None, :]).min(axis=1)
@@ -637,7 +766,16 @@ class BusRouteEnv(gym.Env):
         feat[:n, 1] = np.minimum(g.length[edges] / 1000.0, 5.0)  # km
         feat[:n, 2] = np.minimum(t / 600.0, 5.0)  # đơn vị 10 phút
         # "Tỉ lệ tiến bộ": 1 = đi đúng đường ngắn nhất tới B; <0 = đi xa B.
-        feat[:n, 3] = np.clip((here_back - back) / denom_t, -1, 1)
+        both_back = np.isfinite(here_back) & np.isfinite(back)
+        feat[:n, 3] = np.where(
+            both_back,
+            np.clip(
+                (np.where(both_back, here_back, 0.0) - np.where(both_back, back, 0.0)) / denom_t,
+                -1,
+                1,
+            ),
+            np.where(np.isfinite(back), 1.0, -1.0),  # không về được B từ cạnh đó -> -1
+        )
         feat[:n, 4] = np.clip(gain, -1, 1)  # tiến gần POI trung gian chưa lấy gần nhất
         for j in range(n):  # điểm POI chưa lấy ngay tại nút tới
             feat[j, 5] = sum(
@@ -686,6 +824,7 @@ class BusRouteEnv(gym.Env):
         mask = np.zeros(K, dtype=bool)
         mask[:n] = valid
         self._mask, self._cand = mask, (edges, t, to)
+        self._phi = self._potential(here_poi)
         return np.concatenate([feat.ravel(), glob])
 
     def action_masks(self) -> np.ndarray:
@@ -696,17 +835,34 @@ class BusRouteEnv(gym.Env):
         """
         return self._mask
 
-    def _width_reward(self, edge_idx: int) -> float:
-        """Tính thành phần phạt bề rộng đường (luôn <= 0 để tránh tự quay vòng kiếm thưởng).
+    def _potential(self, here_poi: float) -> float:
+        """Thế năng shaping ``Phi(s) = -c * (thời gian tới POI trung gian gần nhất) / 60``.
+
+        Không còn POI trung gian thì ``Phi = 0``; khoảng cách được chặn bởi ngân sách để hữu hạn.
+        """
+        if len(self._active_rows) == 0:
+            return 0.0
+        d = min(here_poi, self.budget) if math.isfinite(here_poi) else self.budget
+        return -self.progress_coef * d / 60.0
+
+    def _width_reward(self, edge_idx: int, first_visit: bool = True) -> float:
+        """Reward theo độ rộng đường của cạnh vừa đi.
+
+        * data/final: ``level_coef[size_level] * km``; phần cộng (đường to) chỉ tính lần đầu
+          đi qua cạnh để agent không chạy vòng trên đường to để kiếm điểm.
+        * đồ thị cũ: phạt đường hẹp (< 5.5 m) / chưa rõ bề rộng, luôn <= 0.
 
         Args:
             edge_idx: Chỉ số cạnh được chọn trong mảng CSR của ``GraphData``.
-
-        Returns:
-            Giá trị âm cho đường hẹp (< 5.5 m) hoặc đường chưa rõ bề rộng; ``0.0``
-            khi đường đủ rộng (>= 5.5 m).
+            first_visit: ``True`` nếu đây là lần đầu đi cạnh này trong episode.
         """
         length_km = float(self.g.length[edge_idx]) / 1000.0
+        level = int(self.g.level[edge_idx])
+        if level >= 0:
+            coef = float(self.level_coef[level])
+            if coef > 0.0 and not first_visit:
+                return 0.0
+            return coef * length_km
         w = float(self.g.width[edge_idx])
         if math.isfinite(w):
             if w < NARROW_WIDTH_M:
@@ -740,14 +896,10 @@ class BusRouteEnv(gym.Env):
         edge_idx = int(edges[action])
         dt, nxt = float(t[action]), int(to[action])
 
-        # Thưởng định hình (potential-based) dùng CÙNG một bảng POI trước khi thu thêm tại nxt.
-        old_here = float(self.g.nearest_poi_at(self.slot0, prev, self._active_rows))
-        old_nxt = float(self.g.nearest_poi_at(self.slot0, nxt, self._active_rows))
-        shaping = 0.0
-        if math.isfinite(old_here) and math.isfinite(old_nxt):
-            shaping = self.progress_coef * (old_here - old_nxt) / 60.0
-
-        width_reward = self._width_reward(edge_idx)
+        phi_old = self._phi
+        if self._forced:
+            self.forced_steps += 1
+        width_reward = self._width_reward(edge_idx, self._edge_visits.get(edge_idx, 0) == 0)
         edge_len = float(self.g.length[edge_idx])
         edge_w = float(self.g.width[edge_idx])
         if math.isfinite(edge_w):
@@ -756,7 +908,7 @@ class BusRouteEnv(gym.Env):
         else:
             self.unknown_width_m += edge_len
 
-        reward = -self.time_penalty * dt / 60.0 + shaping + width_reward
+        reward = -self.time_penalty * dt / 60.0 + width_reward
         if nxt in self.visited:
             reward -= self.revisit_penalty
         if (
@@ -793,6 +945,11 @@ class BusRouteEnv(gym.Env):
         elif terminated or truncated:
             reward -= self.fail_penalty
 
+        # Shaping chuẩn (Ng et al. 1999): gamma * Phi(s') - Phi(s), Phi(trạng thái kết thúc) = 0.
+        obs = self._observe()
+        shaping = self.gamma * (0.0 if terminated else self._phi) - phi_old
+        reward += shaping
+
         info: dict[str, Any] = {
             "step": self.steps,
             "edge_idx": edge_idx,
@@ -808,6 +965,7 @@ class BusRouteEnv(gym.Env):
             "gained_score": gained,
             "new_pois": new_pois,
             "width_reward": width_reward,
+            "shaping": shaping,
             "reward": float(reward),
             "elapsed_min": self.elapsed / 60,
             "budget_min": self.budget / 60,
@@ -827,6 +985,7 @@ class BusRouteEnv(gym.Env):
                     "end_name": self.end_name,
                     "narrow_m": self.narrow_m,
                     "unknown_width_m": self.unknown_width_m,
+                    "forced_steps": self.forced_steps,
                 }
             )
-        return self._observe(), float(reward), terminated, truncated, info
+        return obs, float(reward), terminated, truncated, info

@@ -70,6 +70,7 @@ def run_episode(
     verbose: bool = False,
     log: Callable[[str], None] = print,
     options: dict[str, Any] | None = None,
+    deterministic: bool = False,
 ) -> dict[str, Any]:
     """Chạy MỘT episode trọn vẹn với chính sách hiện tại và trả về toàn bộ quỹ đạo.
 
@@ -105,7 +106,9 @@ def run_episode(
         mask = env.action_masks()
         with torch.no_grad():
             tensor = torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0)
-            action, value, logp = policy(tensor, action_masks=mask[None])
+            action, value, logp = policy(
+                tensor, deterministic=deterministic, action_masks=mask[None]
+            )
         a = int(action.item())
         next_obs, reward, terminated, truncated, info = env.step(a)
         if verbose:
@@ -539,6 +542,15 @@ def pair_feasible(
 ) -> bool:
     """Cặp (A, B) khả thi nếu đường thẳng nhân hệ số an toàn của env vẫn nằm trong ngân sách."""
     direct = pair_direct_minutes(graph, start, end, start_minute) * 60.0
+    if not math.isfinite(direct):
+        return False
+    # Nếu đường thẳng kéo dài sang khung giờ kế tiếp (vd. giờ cấm) thì phải còn đi được ở đó.
+    from busroute.routing.ppo_env import MINS_TO_SLOT_CHANGE, NEXT_SLOT
+
+    clock = int(start_minute) % 1440
+    if margin * direct > MINS_TO_SLOT_CHANGE[clock] * 60.0:
+        a, b = graph.point_by_id[start][0], graph.point_by_id[end][0]
+        direct = max(direct, float(graph.to_target(NEXT_SLOT[clock], b)[a]))
     return math.isfinite(direct) and margin * direct <= budget_s
 
 
@@ -592,6 +604,7 @@ def train_pair(
     train_env_kwargs = dict(env_kwargs)
     train_env_kwargs.setdefault("revisit_penalty", 0.05)
     train_env_kwargs.setdefault("u_turn_penalty", 0.15)
+    train_env_kwargs.setdefault("gamma", gamma)
     train_env_kwargs["max_episode_steps"] = max_steps
     env = BusRouteEnv(graph, **train_env_kwargs)
     if init_checkpoint is not None:
@@ -619,6 +632,8 @@ def train_pair(
     ent_floor = min(float(min_ent_coef), float(ent_coef))
     travel: list[float] = []
     scores: list[float] = []
+    best: tuple[float, float] | None = None
+    forced_eps = 0
     done_eps = 0
     for u in range(n_updates):
         progress = u / max(n_updates, 1)
@@ -633,8 +648,11 @@ def train_pair(
             batch_eps.append(ep)
             info = ep["info"]
             scores.append(float(info["score"]))
+            forced_eps += int(info.get("forced_steps", 0) > 0)
             if info["success"]:
                 travel.append(float(info["elapsed_min"]))
+                if best is None or float(info["score"]) > best[0]:
+                    best = (float(info["score"]), float(info["elapsed_min"]))
         done_eps += len(batch_eps)
         batch = _episodes_to_batch(batch_eps, gamma, gae_lambda)
         stats = update_policy(
@@ -654,6 +672,9 @@ def train_pair(
             f"  {start}->{end} @{format_minute_hhmm(int(start_minute))} update {u + 1}/{n_updates} "
             f"episodes={done_eps} success={len(travel)} ent={stats['entropy']:.3f}"
         )
+    # Đánh giá greedy (tất định) bằng policy đã train: đây là kết quả chính của job.
+    g_ep = run_episode(env, rollout_policy, seed=seed, options=options, deterministic=True)
+    g_info = g_ep["info"]
     if dev.type != "cpu":
         model.policy.to("cpu")
     if checkpoint is not None:
@@ -696,6 +717,15 @@ def train_pair(
         "mean_score": float(np.mean(scores)) if scores else 0.0,
         "travel_times_min": travel,
         "elapsed_s": time.perf_counter() - t0,
+        "seed": int(seed),
+        "greedy_success": bool(g_info["success"]),
+        "greedy_score": float(g_info["score"]),
+        "greedy_min": float(g_info["elapsed_min"]),
+        "greedy_n_pois": int(g_info["pois"]),
+        "greedy_forced_steps": int(g_info.get("forced_steps", 0)),
+        "best_score": best[0] if best else None,
+        "best_min": best[1] if best else None,
+        "n_forced_episodes": forced_eps,
     }
 
 

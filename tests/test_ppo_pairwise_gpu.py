@@ -110,6 +110,7 @@ def test_batched_env_matches_cpu_bus_route_env(graph: GraphData, gpu_graph: GPUG
         g_obs, g_mask, g_rew, g_term, g_trunc, g_succ = gpu_env.step(act_t, alive_t)
 
         g_obs_np = g_obs.cpu().numpy()
+        assert np.isfinite(g_obs_np).all(), f"NaN/inf in observation at step {step_idx}"
         g_mask_np = g_mask.cpu().numpy()
         g_rew_np = g_rew.cpu().numpy()
         g_term_np = g_term.cpu().numpy()
@@ -130,7 +131,7 @@ def test_batched_env_matches_cpu_bus_route_env(graph: GraphData, gpu_graph: GPUG
             if cterm or ctrunc:
                 alive_cpu[i] = False
                 assert float(gpu_env.score[i].item()) == pytest.approx(cpu_envs[i].score, abs=1e-4)
-                assert float(gpu_env.elapsed[i].item()) == pytest.approx(cpu_envs[i].elapsed, abs=1e-2)
+                assert float(gpu_env.elapsed[i].item()) == pytest.approx(cpu_envs[i].elapsed, abs=1e-2, rel=1e-6)
 
 
 def test_batched_policy_matches_sb3_street_edge_policy(graph: GraphData) -> None:

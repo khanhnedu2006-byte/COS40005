@@ -3,7 +3,13 @@
 import numpy as np
 import pytest
 
-from busroute.routing.ppo_env import NARROW_WIDTH_M, REDUCED_DIR, BusRouteEnv, GraphData
+from busroute.routing.ppo_env import (
+    NARROW_WIDTH_M,
+    REDUCED_DIR,
+    SIZE_LEVELS,
+    BusRouteEnv,
+    GraphData,
+)
 
 pytestmark = pytest.mark.skipif(
     not (REDUCED_DIR / "nodes_reduced.parquet").exists(),
@@ -150,8 +156,15 @@ def test_update_policy_decoupled_actor_critic_grad_clipping(graph):
     assert np.isfinite(stats["value_loss"]) and np.isfinite(stats["policy_loss"])
 
 
-def test_road_width_reward_penalizes_narrow_and_unknown(graph):
+@pytest.fixture(scope="module")
+def legacy_graph():
+    """Đồ thị parquet rút gọn cũ (bề rộng theo mét)."""
+    return GraphData.load(REDUCED_DIR)
+
+
+def test_road_width_reward_penalizes_narrow_and_unknown(legacy_graph):
     """Đường >= 5.5 m không bị phạt; đường chưa rõ bị phạt nhẹ; đường hẹp bị phạt nặng."""
+    graph = legacy_graph
     env = BusRouteEnv(graph)
     narrow_idx = int(np.flatnonzero(graph.narrow)[0])
     wide_idx = int(np.flatnonzero(np.isfinite(graph.width) & (~graph.narrow))[0])
@@ -166,6 +179,31 @@ def test_road_width_reward_penalizes_narrow_and_unknown(graph):
     unknown_per_km = env._width_reward(unknown_idx) / (graph.length[unknown_idx] / 1000.0)
     assert narrow_per_km < unknown_per_km <= -env.unknown_width_penalty + 1e-9
     assert graph.width[narrow_idx] < NARROW_WIDTH_M
+
+
+def test_size_level_reward_on_final_dataset(graph):
+    """data/final: đường to cộng (chỉ lần đầu), đường bé trừ nặng hơn đường nhỏ."""
+    assert graph.has_levels
+    env = BusRouteEnv(graph)
+    idx = {lv: int(np.flatnonzero(graph.level == i)[0]) for i, lv in enumerate(SIZE_LEVELS)}
+    per_km = {
+        lv: env._width_reward(e) / (graph.length[e] / 1000.0) for lv, e in idx.items()
+    }
+    assert per_km["big"] > 0.0 == per_km["medium"]
+    assert per_km["local"] < per_km["small"] < 0.0
+    assert env._width_reward(idx["big"], first_visit=False) == 0.0
+    assert env._width_reward(idx["local"], first_visit=False) < 0.0
+
+
+def test_ring_deep_banned_in_ban_slots(graph):
+    """Cạnh ring_deep bị chặn (thời gian rất lớn) trong giờ cấm, đi bình thường ngoài giờ cấm."""
+    import pandas as pd
+
+    from busroute.routing.ppo_env import BANNED_TIME_S, FINAL_DIR
+
+    deep = pd.read_csv(FINAL_DIR / "road_edges.csv", usecols=["ring_deep"]).ring_deep.sum()
+    assert (graph.time["ban_noon"] >= BANNED_TIME_S).sum() == deep
+    assert (graph.time["morning"] < BANNED_TIME_S).all()
 
 
 def test_ppo_smoke(graph, tmp_path):

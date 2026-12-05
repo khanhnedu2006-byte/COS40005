@@ -42,15 +42,38 @@ python scripts/ppo_pairwise_train.py --pairs all --init-checkpoint checkpoints/p
 - Share the JSONL back through git (or copy it); it is append-only, so merge machines' files with `cat`.
 - Start times are the 5 slot representatives `08:00,11:15,14:30,17:45,20:30`.
 
-## 4. Will a GPU help?
+## 4. GPU training (recommended) — `scripts/ppo_pairwise_gpu_train.py`
 
-Mostly **no; more CPU cores help far more.**
-- Each episode is ~hundreds of environment steps (SciPy/NumPy on CPU) with one-at-a-time policy inference;
-  that dominates the runtime and always runs on the CPU, even with `--device cuda`.
-- `--device cuda` only moves the PPO *update* (64 updates per 1024-episode job) to the GPU. That part is small, so
-  expect a modest gain at best. This was **not benchmarked on a GPU** (the dev machine has none).
-- Use `--device cuda` only with `--workers 1` (CUDA contexts and forked workers do not mix); with `--workers > 1`
-  the script forces CPU. For a sweep, prefer many CPU workers: one worker per core, torch pinned to 1 thread
-  (12 threads was ~7x slower than 1).
-- If the machine has a GPU, a quick check is worth it: run the pilot with `--device cpu` and `--device cuda`
-  and compare the printed `s/job`.
+The GPU trainer runs the whole environment as torch tensors and trains `--jobs-per-batch`
+specialists at once, so the GPU does help here (unlike the CPU script above).
+
+```bash
+# 1) speed check (~5 min): compare s/job for 32 / 64 / 128 jobs per batch, keep the fastest
+python scripts/ppo_pairwise_gpu_train.py --pairs all --limit 128 --jobs-per-batch 128 --out results/bench.jsonl
+# 2) full sweep, one seed (resumable)
+python scripts/ppo_pairwise_gpu_train.py --pairs all --jobs-per-batch 128 --save-checkpoints checkpoints/pairwise
+# 3) stability check: same 100 random jobs with 3 seeds, then summarise
+python scripts/ppo_pairwise_gpu_train.py --pairs all --sample 100 --seeds 0,1,2 --out results/ppo_pairwise_seeds.jsonl
+python scripts/ppo_pairwise_summary.py results/ppo_pairwise_seeds.jsonl
+```
+
+### What each JSONL row means (v2, `results/ppo_pairwise_v2.jsonl`)
+
+| Field | Meaning |
+|---|---|
+| `greedy_success`, `greedy_score`, `greedy_min`, `greedy_pois`, `greedy_n_pois` | **Main result.** The trained policy run once deterministically (arg-max action). |
+| `greedy_forced_steps` | Steps where no edge was safe and the mask forced the fastest edge to B. `0` = the policy reached B on its own. |
+| `best_score`, `best_min` | Highest-POI-score episode that reached B in time during training. |
+| `n_success`, `min_min`, `max_min`, `mean_min`, `mean_score` | Statistics of the 1024 **training** episodes (include early random ones); kept for compatibility, not the model's result. |
+| `n_forced_episodes` | Training episodes that needed at least one forced step. |
+| `seed` | Training seed; job key is `(start, end, time, seed)`. |
+
+Report `greedy_score` / clean success (`greedy_success` and `greedy_forced_steps == 0`) and the
+seed spread from `ppo_pairwise_summary.py`, not `min_min`/`max_min`.
+
+## 5. CPU vs GPU
+
+- `scripts/ppo_pairwise_train.py` (CPU, one job per worker): ~530 s/job with one thread.
+- `scripts/ppo_pairwise_gpu_train.py`: ~3.2 s/job measured with 32 jobs per batch (Dec 2026 run).
+  The loop is bound by kernel launches, so more jobs per batch lowers s/job almost linearly until
+  the GPU is saturated; try 64/128.

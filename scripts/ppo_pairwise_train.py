@@ -37,7 +37,7 @@ from busroute.routing.ppo_train import (  # noqa: E402
 from busroute.utils.timeslots import slot_of, to_minutes  # noqa: E402
 
 DEFAULT_TIMES = "08:00,11:15,14:30,17:45,20:30"  # giờ đại diện 5 khung (SLOT_DEPART)
-DEFAULT_OUT = ROOT / "results" / "ppo_pairwise.jsonl"
+DEFAULT_OUT = ROOT / "results" / "ppo_pairwise_v2.jsonl"
 
 _GRAPH: GraphData | None = None  # nạp trước khi fork để các worker dùng chung (copy-on-write)
 _CFG: dict[str, Any] = {}
@@ -123,6 +123,7 @@ def _run_job(job: tuple[str, str, str]) -> dict[str, Any]:
         device=cfg["device"],
     )
     res["time"] = hhmm
+    res["seed"] = int(cfg["seed"])
     if not cfg["save_times"]:
         res.pop("travel_times_min", None)
     return res

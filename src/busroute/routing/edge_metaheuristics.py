@@ -26,7 +26,13 @@ from busroute.routing.base import (
     RouteRequest,
     _fork_worker_dispatch,
 )
-from busroute.routing.ppo_env import NARROW_WIDTH_M, REDUCED_DIR, GraphData
+from busroute.routing.ppo_env import (
+    DEFAULT_LEVEL_REWARD_PER_KM,
+    NARROW_WIDTH_M,
+    REDUCED_DIR,
+    SIZE_LEVELS,
+    GraphData,
+)
 from busroute.routing.road_dijkstra import road_instructions, road_widths
 from busroute.routing.road_graph import NoRoadRouteError, resolve_road_tables
 from busroute.utils.timeslots import slot_of
@@ -38,6 +44,7 @@ PPO_REVISIT_PENALTY = 0.02
 PPO_NARROW_PENALTY = 1.0
 PPO_UNKNOWN_WIDTH_PENALTY = 0.05
 PPO_SUCCESS_BONUS = 1.0
+PPO_GAMMA = 0.995
 
 
 @dataclass(frozen=True)
@@ -1107,48 +1114,59 @@ class StreetACOSolver(StreetBaseSolver):
 
     @classmethod
     def _walk_ppo_return(
-        cls, graph: GraphData, walk: EdgeWalk, start_minute: int
+        cls, graph: GraphData, walk: EdgeWalk, start_minute: int, budget_s: float = 7200.0
     ) -> float:
-        """Tính chính xác tổng phần thưởng episode của ``BusRouteEnv`` cho một ``EdgeWalk``."""
-        slot0 = slot_of(start_minute)
-        walk_dists = graph.poi_distance_table(slot0)[np.asarray(walk.nodes, dtype=np.int64)]
+        """Tính chính xác tổng phần thưởng episode của ``BusRouteEnv`` cho một ``EdgeWalk``.
+
+        Khớp reward chuẩn của env: shaping ``gamma*Phi(s') - Phi(s)`` theo khung giờ hiện tại,
+        reward cấp đường (data/final) hoặc phạt bề rộng (đồ thị cũ).
+        """
+        nodes = np.asarray(walk.nodes, dtype=np.int64)
         cur = walk.nodes[0]
         end_node = walk.nodes[-1]
         elapsed = 0.0
         visited: set[int] = {cur}
+        edge_seen: set[int] = set()
         collected_mask = cls._node_poi_mask(graph, cur)
         active_rows = graph.active_poi_rows(collected_mask, end_node)
-        here_poi = float(walk_dists[0, active_rows].min()) if len(active_rows) else float("inf")
+        level_coef = [DEFAULT_LEVEL_REWARD_PER_KM[name] for name in SIZE_LEVELS]
+
+        def potential(node: int, minute_clock: float) -> float:
+            if len(active_rows) == 0:
+                return 0.0
+            slot = slot_of((start_minute + int(minute_clock // 60)) % 1440)
+            d = float(graph.poi_distance_table(slot)[node, active_rows].min())
+            d = min(d, budget_s) if math.isfinite(d) else budget_s
+            return -PPO_PROGRESS_COEF * d / 60.0
+
+        phi = potential(int(nodes[0]), 0.0)
         total = 0.0
-        for step, edge in enumerate(walk.edges):
+        for edge in walk.edges:
             slot = slot_of((start_minute + int(elapsed // 60)) % 1440)
             dt = float(graph.time[slot][edge])
             nxt = int(graph.dst[edge])
-            nxt_poi = (
-                float(walk_dists[step + 1, active_rows].min())
-                if len(active_rows)
-                else float("inf")
-            )
-            shaping = 0.0
-            if math.isfinite(here_poi) and math.isfinite(nxt_poi):
-                shaping = PPO_PROGRESS_COEF * (here_poi - nxt_poi) / 60.0
 
             length_km = float(graph.length[edge]) / 1000.0
-            w = float(graph.width[edge])
-            if math.isfinite(w):
-                width_reward = (
-                    -PPO_NARROW_PENALTY
-                    * length_km
-                    * (1.0 + (NARROW_WIDTH_M - w) / NARROW_WIDTH_M)
-                    if w < NARROW_WIDTH_M
-                    else 0.0
-                )
+            level = int(graph.level[edge]) if hasattr(graph, "level") else -1
+            if level >= 0:
+                coef = level_coef[level]
+                width_reward = 0.0 if (coef > 0.0 and edge in edge_seen) else coef * length_km
             else:
-                width_reward = -PPO_UNKNOWN_WIDTH_PENALTY * length_km
+                w = float(graph.width[edge])
+                if math.isfinite(w):
+                    width_reward = (
+                        -PPO_NARROW_PENALTY
+                        * length_km
+                        * (1.0 + (NARROW_WIDTH_M - w) / NARROW_WIDTH_M)
+                        if w < NARROW_WIDTH_M
+                        else 0.0
+                    )
+                else:
+                    width_reward = -PPO_UNKNOWN_WIDTH_PENALTY * length_km
+            edge_seen.add(int(edge))
 
             reward = (
                 -PPO_TIME_PENALTY * (dt / 60.0)
-                + shaping
                 + width_reward
                 - (PPO_REVISIT_PENALTY if nxt in visited else 0.0)
             )
@@ -1160,15 +1178,12 @@ class StreetACOSolver(StreetBaseSolver):
                 reward += cls._mask_score(graph, new_mask & ~collected_mask)
                 collected_mask = new_mask
                 active_rows = graph.active_poi_rows(collected_mask, end_node)
-                here_poi = (
-                    float(walk_dists[step + 1, active_rows].min())
-                    if len(active_rows)
-                    else float("inf")
-                )
-            else:
-                here_poi = nxt_poi
-            if cur == end_node:
+            terminal = cur == end_node
+            if terminal:
                 reward += PPO_SUCCESS_BONUS
+            phi_new = 0.0 if terminal else potential(cur, elapsed)
+            reward += PPO_GAMMA * phi_new - phi
+            phi = phi_new
             total += reward
         return total
 
@@ -1387,8 +1402,10 @@ def walk_to_snapshot(
     )
 
 
-def _walk_ppo_return(graph: GraphData, walk: EdgeWalk, start_minute: int) -> float:
-    return StreetACOSolver._walk_ppo_return(graph, walk, start_minute)
+def _walk_ppo_return(
+    graph: GraphData, walk: EdgeWalk, start_minute: int, budget_s: float = 7200.0
+) -> float:
+    return StreetACOSolver._walk_ppo_return(graph, walk, start_minute, budget_s)
 
 
 def _prune_zero_poi_cycles(

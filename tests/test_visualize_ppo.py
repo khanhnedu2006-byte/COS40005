@@ -20,8 +20,8 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def graph():
-    """Nạp một lần ``GraphData`` cho toàn bộ module kiểm thử."""
-    return GraphData.load()
+    """Nạp một lần ``GraphData`` (đồ thị rút gọn cũ có ``via_nodes``) cho module kiểm thử."""
+    return GraphData.load(REDUCED_DIR)
 
 
 def test_expand_edge_coords_handles_contracted_edge(graph):

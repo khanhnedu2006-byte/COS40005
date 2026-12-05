@@ -26,7 +26,11 @@ from torch import nn
 
 from busroute.graph.ab_estimator import SLOTS
 from busroute.routing.ppo_env import (
+    MINS_TO_SLOT_CHANGE,
+    NEXT_SLOT,
+    DEFAULT_LEVEL_REWARD_PER_KM,
     DEFAULT_WIDTH_M,
+    SIZE_LEVELS,
     EDGE_FEATURES,
     GLOBAL_FEATURES,
     MAX_WIDTH_NORM_M,
@@ -82,6 +86,7 @@ class GPUGraphData:
         node_edge_len_m = np.zeros((self.n, self.K), dtype=np.float32)
         node_edge_narrow = np.zeros((self.n, self.K), dtype=np.float32)
         node_edge_width_m = np.full((self.n, self.K), np.nan, dtype=np.float32)
+        node_edge_level = np.full((self.n, self.K), -1, dtype=np.int64)
         node_edge_time = np.zeros((self.n_slots, self.n, self.K), dtype=np.float32)
 
         # Vectorized CSR -> dense [N, K] scatter (no Python loop over 44k nodes).
@@ -93,6 +98,7 @@ class GPUGraphData:
         node_edge_len_m[src_nodes, edge_pos] = graph.length.astype(np.float32)
         node_edge_narrow[src_nodes, edge_pos] = graph.narrow.astype(np.float32)
         node_edge_width_m[src_nodes, edge_pos] = graph.width.astype(np.float32)
+        node_edge_level[src_nodes, edge_pos] = graph.level
         for s_idx, slot in enumerate(SLOTS):
             node_edge_time[s_idx, src_nodes, edge_pos] = graph.time[slot].astype(np.float32)
 
@@ -163,7 +169,13 @@ class GPUGraphData:
             node_edge_width_unk, dtype=torch.float32, device=device
         )
         self.node_edge_time = torch.as_tensor(node_edge_time, dtype=torch.float32, device=device)
+        self.node_edge_level = torch.as_tensor(node_edge_level, dtype=torch.long, device=device)
+        self.has_levels = bool(getattr(graph, "has_levels", False))
         self.slot_by_minute = torch.as_tensor(slot_by_minute, dtype=torch.long, device=device)
+        self.mins_to_change = torch.as_tensor(MINS_TO_SLOT_CHANGE, dtype=torch.float32, device=device)
+        self.next_slot = torch.as_tensor(
+            [SLOT_TO_IDX[name] for name in NEXT_SLOT], dtype=torch.long, device=device
+        )
         self.poi_scores = torch.as_tensor(
             graph.poi_score.astype(np.float32), dtype=torch.float32, device=device
         )
@@ -175,10 +187,29 @@ class GPUGraphData:
         self.target_dist = torch.as_tensor(target_dist, dtype=torch.float32, device=device)
 
     def width_reward_table(
-        self, narrow_penalty: float, unknown_width_penalty: float
-    ) -> torch.Tensor:
-        """Precompute ``[N, K]`` width reward tensor for given penalty coefficients."""
+        self,
+        narrow_penalty: float,
+        unknown_width_penalty: float,
+        level_reward_per_km: dict[str, float] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Bảng reward độ rộng ``[N, K]``: (phần luôn tính, phần thưởng chỉ tính lần đầu đi cạnh)."""
         len_km = self.node_edge_len_m / 1000.0
+        valid_f = self.node_edge_valid.to(torch.float32)
+        if self.has_levels:
+            coef_map = {**DEFAULT_LEVEL_REWARD_PER_KM, **(level_reward_per_km or {})}
+            coef = torch.tensor(
+                [coef_map[name] for name in SIZE_LEVELS] + [0.0],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            lvl = torch.where(
+                self.node_edge_level >= 0,
+                self.node_edge_level,
+                torch.full_like(self.node_edge_level, len(SIZE_LEVELS)),
+            )
+            rew = coef[lvl] * len_km * valid_f
+            # Đường to: chỉ thưởng lần đầu đi cạnh để tránh chạy vòng kiếm điểm.
+            return rew.clamp(max=0.0), rew.clamp(min=0.0)
         w = self.node_edge_width_m
         finite = torch.isfinite(w)
         narrow = finite & (w < NARROW_WIDTH_M)
@@ -187,7 +218,7 @@ class GPUGraphData:
         unk_rew = -unknown_width_penalty * len_km
         rew = torch.where(narrow, narrow_rew, torch.zeros_like(len_km))
         rew = torch.where(finite, rew, unk_rew)
-        return rew * self.node_edge_valid.to(torch.float32)
+        return rew * valid_f, torch.zeros_like(len_km)
 
 
 class BatchedBusRouteEnv:
@@ -208,6 +239,8 @@ class BatchedBusRouteEnv:
         unknown_width_penalty: float = 0.05,
         success_bonus: float = 1.0,
         fail_penalty: float = 5.0,
+        gamma: float = 0.995,
+        level_reward_per_km: dict[str, float] | None = None,
     ) -> None:
         self.g = gpu_graph
         self.B = int(batch_size)
@@ -223,8 +256,9 @@ class BatchedBusRouteEnv:
         self.fail_penalty = float(fail_penalty)
         self.obs_dim = self.K * EDGE_FEATURES + GLOBAL_FEATURES
 
-        self.width_rew_table = gpu_graph.width_reward_table(
-            narrow_penalty, unknown_width_penalty
+        self.gamma = float(gamma)
+        self.width_rew_table, self.width_bonus_table = gpu_graph.width_reward_table(
+            narrow_penalty, unknown_width_penalty, level_reward_per_km
         )
         self._env_idx = torch.arange(self.B, dtype=torch.long, device=self.dev)
         self._u_arange = torch.arange(gpu_graph.n_unique_poi, dtype=torch.long, device=self.dev)
@@ -244,6 +278,9 @@ class BatchedBusRouteEnv:
         self.elapsed = torch.zeros(self.B, dtype=torch.float32, device=self.dev)
         self.steps = torch.zeros(self.B, dtype=torch.long, device=self.dev)
         self.score = torch.zeros(self.B, dtype=torch.float32, device=self.dev)
+        self.forced_steps = torch.zeros(self.B, dtype=torch.long, device=self.dev)
+        self._forced = torch.zeros(self.B, dtype=torch.bool, device=self.dev)
+        self._phi = torch.zeros(self.B, dtype=torch.float32, device=self.dev)
         self.collected = torch.zeros((self.B, gpu_graph.n_poi), dtype=torch.bool, device=self.dev)
         self.visited = torch.zeros((self.B, gpu_graph.n), dtype=torch.bool, device=self.dev)
         self.edge_visits = torch.zeros((self.B, gpu_graph.n_edges), dtype=torch.uint8, device=self.dev)
@@ -279,6 +316,7 @@ class BatchedBusRouteEnv:
         self.elapsed.zero_()
         self.steps.zero_()
         self.score.zero_()
+        self.forced_steps.zero_()
         self.collected.zero_()
         self.visited.zero_()
         self.edge_visits.zero_()
@@ -311,15 +349,25 @@ class BatchedBusRouteEnv:
         back = g.target_dist[slot.unsqueeze(1), to, tcol.unsqueeze(1)]  # [B, K]
 
         # Action mask + fallback to fastest-to-target edge if no edge satisfies slack >= 0.
-        slack = self.budget.unsqueeze(1) - self.elapsed.unsqueeze(1) - t - back * self.margin
+        # Đổi khung giờ sắp tới (vd. vào giờ cấm): nếu (đi cạnh + về B) vượt qua lúc đổi thì dùng
+        # max với thời gian về B ở khung giờ kế tiếp (khớp back_with_ban của BusRouteEnv).
+        clock = (self.start_minute + (self.elapsed // 60.0).to(torch.long)) % 1440
+        secs_to_change = g.mins_to_change[clock] * 60.0 - (
+            self.elapsed - 60.0 * torch.floor(self.elapsed / 60.0)
+        )
+        cross = t + back * self.margin > secs_to_change.unsqueeze(1)
+        back_next = g.target_dist[g.next_slot[clock].unsqueeze(1), to, tcol.unsqueeze(1)]
+        back_mask = torch.where(cross, torch.maximum(back, back_next), back)
+        slack = self.budget.unsqueeze(1) - self.elapsed.unsqueeze(1) - t - back_mask * self.margin
         valid = edge_exists & (slack >= 0.0)
         any_valid = valid.any(dim=-1)
         has_edges = g.node_deg[cur] > 0
         need_fallback = (~any_valid) & has_edges
+        self._forced = need_fallback
         if need_fallback.any():
             score_fb = torch.where(
                 edge_exists,
-                t + back,
+                t + back_mask,
                 torch.full_like(t, float("inf")),
             )
             best_k = score_fb.argmin(dim=-1)  # [B]
@@ -335,7 +383,7 @@ class BatchedBusRouteEnv:
         active_scores = (uncollected_f @ g.poi_to_u_score) * not_target_u.to(torch.float32)  # [B, U]
 
         if g.n_unique_poi > 0:
-            slot0 = self.slot0  # [B]
+            slot0 = slot  # khung giờ HIỆN TẠI (khớp BusRouteEnv)
             here_dists = g.poi_dist[slot0, cur]  # [B, U]
             here_dists_m = here_dists.masked_fill(~active_mask, float("inf"))
             here_poi = here_dists_m.min(dim=-1).values  # [B]
@@ -345,10 +393,13 @@ class BatchedBusRouteEnv:
             poi_to_min = to_dists_m.min(dim=-1)
             poi_to = poi_to_min.values  # [B, K]
             nearest_to_idx = poi_to_min.indices  # [B, K]
+            # Nhiều POI cách đều: lấy điểm cao nhất (tất định, khớp BusRouteEnv).
+            tie = to_dists_m == poi_to.unsqueeze(-1)
+            tie_score = torch.where(
+                tie, active_scores.unsqueeze(1).expand_as(tie), torch.full_like(to_dists_m, -1.0)
+            ).amax(dim=-1)
             nearest_poi_score_to = torch.where(
-                torch.isfinite(poi_to),
-                active_scores.gather(1, nearest_to_idx),
-                torch.zeros_like(poi_to),
+                torch.isfinite(poi_to), tie_score, torch.zeros_like(poi_to)
             )
 
             score_scale = (active_scores / 5.0).clamp(min=0.25)  # [B, U]
@@ -392,13 +443,22 @@ class BatchedBusRouteEnv:
         feat13 = (to == self.prev_node.unsqueeze(1)).to(torch.float32)
         feat14 = (self.edge_visits[env_col, edges].to(torch.float32) / 3.0).clamp(max=1.0)
 
+        # Feature 3: tỉ lệ tiến về B; inf - inf (không về được B) phải ra số hữu hạn, không NaN.
+        hb = here_back.unsqueeze(1).expand_as(back)
+        both_back = torch.isfinite(hb) & torch.isfinite(back)
+        feat3 = torch.where(
+            both_back,
+            (torch.where(both_back, hb - back, torch.zeros_like(back)) / denom_t).clamp(-1.0, 1.0),
+            torch.where(torch.isfinite(back), torch.ones_like(back), -torch.ones_like(back)),
+        )
+
         budget_safe = self.budget.clamp(min=1e-6).unsqueeze(1)
         feat = torch.stack(
             [
                 valid.to(torch.float32),
                 g.node_edge_len_km[cur],
                 (t / 600.0).clamp(max=5.0),
-                ((here_back.unsqueeze(1) - back) / denom_t).clamp(-1.0, 1.0),
+                feat3,
                 gain.clamp(-1.0, 1.0),
                 feat5,
                 feat6,
@@ -444,6 +504,12 @@ class BatchedBusRouteEnv:
         self._here_poi = here_poi
         self._poi_to = poi_to
         self._mask = valid
+        # Thế năng shaping Phi(s) = -c * min(d_POI, budget) / 60; không còn POI trung gian -> 0.
+        any_active = active_mask.any(dim=-1)
+        d = torch.where(torch.isfinite(here_poi), here_poi, self.budget).minimum(self.budget)
+        self._phi = torch.where(
+            any_active, -self.progress_coef * d / 60.0, torch.zeros_like(d)
+        )
         return obs, valid
 
     def step(
@@ -456,21 +522,17 @@ class BatchedBusRouteEnv:
         dt = self._cand_t[env_idx, actions]
         nxt = self._cand_to[env_idx, actions]
 
-        # Potential-based shaping using pre-collection distances cached in _observe().
-        old_here = self._here_poi
-        old_nxt = self._poi_to[env_idx, actions]
-        both_fin = torch.isfinite(old_here) & torch.isfinite(old_nxt)
-        shaping = torch.where(
-            both_fin,
-            self.progress_coef * (old_here - old_nxt) / 60.0,
-            torch.zeros_like(dt),
-        )
+        phi_old = self._phi
+        self.forced_steps = self.forced_steps + (self._forced & alive).to(torch.long)
 
-        width_rew = self.width_rew_table[prev, actions]
+        first_visit = self.edge_visits[env_idx, edge_idx] == 0
+        width_rew = self.width_rew_table[prev, actions] + torch.where(
+            first_visit, self.width_bonus_table[prev, actions], torch.zeros_like(dt)
+        )
         revisit = self.visited[env_idx, nxt]
         uturn = (~self.just_collected) & (self.prev_node >= 0) & (nxt == self.prev_node)
 
-        reward = -self.time_penalty * (dt / 60.0) + shaping + width_rew
+        reward = -self.time_penalty * (dt / 60.0) + width_rew
         reward = reward - revisit.to(torch.float32) * self.revisit_penalty
         reward = reward - uturn.to(torch.float32) * self.u_turn_penalty
 
@@ -505,9 +567,11 @@ class BatchedBusRouteEnv:
 
         reward = reward + success.to(torch.float32) * self.success_bonus
         reward = reward - failed.to(torch.float32) * self.fail_penalty
-        reward = reward * alive_f
 
         obs, mask = self._observe()
+        # Shaping chuẩn: gamma * Phi(s') - Phi(s), Phi(trạng thái kết thúc) = 0.
+        phi_new = torch.where(terminated, torch.zeros_like(self._phi), self._phi)
+        reward = (reward + self.gamma * phi_new - phi_old) * alive_f
         return obs, mask, reward, terminated, truncated, success
 
 
@@ -917,6 +981,68 @@ def _clip_grad_norm_per_model(
             p.grad.mul_(scale.view(view))
 
 
+@torch.no_grad()
+def greedy_rollout_gpu(
+    policy: BatchedStreetEdgePolicy,
+    env: BatchedBusRouteEnv,
+    M: int,
+    E_max: int,
+    sn_exp: torch.Tensor,
+    en_exp: torch.Tensor,
+    tc_exp: torch.Tensor,
+    mn_exp: torch.Tensor,
+    bud_exp: torch.Tensor,
+    max_steps: int,
+) -> dict[str, Any]:
+    """Chạy 1 episode greedy (argmax có mask) cho mỗi job; trả kết quả và chuỗi nút đã đi."""
+    obs_flat, mask_flat = env.reset(sn_exp, en_exp, tc_exp, mn_exp, bud_exp)
+    obs = obs_flat.reshape(M, E_max, -1)
+    mask = mask_flat.reshape(M, E_max, -1)
+    alive = torch.zeros((M, E_max), dtype=torch.bool, device=env.dev)
+    alive[:, 0] = True
+    success = torch.zeros(M, dtype=torch.bool, device=env.dev)
+    path = [env.cur.reshape(M, E_max)[:, 0].clone()]
+    for _ in range(max_steps):
+        logits = policy.forward_actor(obs)
+        logits = logits.masked_fill(~mask, torch.finfo(logits.dtype).min)
+        act = logits.argmax(dim=-1)
+        nobs, nmask, _, term, trunc, succ = env.step(act.reshape(-1), alive.reshape(-1))
+        success |= succ.reshape(M, E_max)[:, 0]
+        path.append(env.cur.reshape(M, E_max)[:, 0].clone())
+        alive = alive & ~(term | trunc).reshape(M, E_max)
+        obs, mask = nobs.reshape(M, E_max, -1), nmask.reshape(M, E_max, -1)
+        if not alive.any():
+            break
+    col0 = torch.arange(M, device=env.dev) * E_max
+    path_np = torch.stack(path, dim=1).cpu().numpy()  # [M, T+1]
+    graph = env.g.graph
+    pois: list[list[str]] = []
+    paths: list[list[int]] = []
+    for m in range(M):
+        # Cắt đoạn đứng yên sau khi episode kết thúc (env đóng băng nút cuối).
+        nodes = path_np[m].tolist()
+        last = len(nodes)
+        while last > 1 and nodes[last - 1] == nodes[last - 2]:
+            last -= 1
+        nodes = nodes[:last]
+        seen: list[str] = []
+        for node in nodes:
+            for p_idx in graph.pois_at.get(int(node), ()):
+                pid = graph.poi_ids[p_idx]
+                if pid not in seen:
+                    seen.append(pid)
+        pois.append(seen)
+        paths.append(nodes)
+    return {
+        "success": success.cpu().numpy(),
+        "score": env.score[col0].cpu().numpy(),
+        "elapsed_min": (env.elapsed[col0] / 60.0).cpu().numpy(),
+        "forced_steps": env.forced_steps[col0].cpu().numpy(),
+        "pois": pois,
+        "path": paths,
+    }
+
+
 def train_pairs_gpu(
     gpu_graph: GPUGraphData,
     jobs: Sequence[tuple[str, str, str]],
@@ -943,9 +1069,16 @@ def train_pairs_gpu(
     save_checkpoints_dir: str | Path | None = None,
     save_checkpoint_paths: Sequence[Path] | None = None,
     save_times: bool = False,
+    save_routes: bool = False,
     cancelled: Callable[[], bool] | None = None,
 ) -> list[dict[str, Any]]:
-    """Train ``M = len(jobs)`` independent pairwise PPO specialists in parallel on GPU."""
+    """Train ``M = len(jobs)`` independent pairwise PPO specialists in parallel on GPU.
+
+    Sau khi train xong, mỗi job được ĐÁNH GIÁ bằng 1 episode greedy (luôn chọn hành động có
+    xác suất cao nhất, môi trường tất định) -> ``greedy_*`` là kết quả chính của model.
+    ``best_*`` là episode tốt nhất (theo điểm POI) gặp trong lúc train; ``min/max/mean_min``
+    giữ lại để tương thích, đó là thống kê các episode lúc train (có cả lúc còn ngẫu nhiên).
+    """
     M = len(jobs)
     if M == 0:
         return []
@@ -991,6 +1124,7 @@ def train_pairs_gpu(
         max_episode_steps=max_steps,
         revisit_penalty=0.05,
         u_turn_penalty=0.15,
+        gamma=gamma,
     )
 
     # Pre-allocate rollout buffers [max_steps, M, E_max, ...].
@@ -1007,6 +1141,8 @@ def train_pairs_gpu(
     # Per-job episode stats accumulators on CPU (appended once per update).
     travel_per_job: list[list[float]] = [[] for _ in range(M)]
     scores_per_job: list[list[float]] = [[] for _ in range(M)]
+    best_per_job: list[tuple[float, float] | None] = [None for _ in range(M)]
+    forced_eps_per_job = [0 for _ in range(M)]
 
     sn_base = torch.as_tensor(start_nodes_l, dtype=torch.long, device=dev)
     en_base = torch.as_tensor(end_nodes_l, dtype=torch.long, device=dev)
@@ -1043,6 +1179,7 @@ def train_pairs_gpu(
         ep_success = torch.zeros((M, E_max), dtype=torch.bool, device=dev)
         ep_elapsed_min = torch.zeros((M, E_max), dtype=torch.float32, device=dev)
         ep_score = torch.zeros((M, E_max), dtype=torch.float32, device=dev)
+        ep_forced = torch.zeros((M, E_max), dtype=torch.long, device=dev)
 
         steps_used = max_steps
         for t in range(max_steps):
@@ -1071,6 +1208,9 @@ def train_pairs_gpu(
                 ep_success |= succ
                 ep_elapsed_min = torch.where(finished_now, cur_elapsed_min, ep_elapsed_min)
                 ep_score = torch.where(finished_now, cur_score, ep_score)
+                ep_forced = torch.where(
+                    finished_now, env.forced_steps.reshape(M, E_max), ep_forced
+                )
 
             next_obs = next_obs_f.reshape(M, E_max, obs_dim)
             next_mask = next_mask_f.reshape(M, E_max, K)
@@ -1092,11 +1232,16 @@ def train_pairs_gpu(
         succ_cpu = ep_success[:, :cur_E].cpu().numpy()
         elap_cpu = ep_elapsed_min[:, :cur_E].cpu().numpy()
         score_cpu = ep_score[:, :cur_E].cpu().numpy()
+        forced_cpu = ep_forced[:, :cur_E].cpu().numpy()
         for m in range(M):
             scores_per_job[m].extend(score_cpu[m].tolist())
+            forced_eps_per_job[m] += int((forced_cpu[m] > 0).sum())
             for e in range(cur_E):
                 if succ_cpu[m, e]:
                     travel_per_job[m].append(float(elap_cpu[m, e]))
+                    best = best_per_job[m]
+                    if best is None or float(score_cpu[m, e]) > best[0]:
+                        best_per_job[m] = (float(score_cpu[m, e]), float(elap_cpu[m, e]))
 
         # ---- Phase 2: Vectorized per-episode GAE on GPU ----
         T = steps_used
@@ -1225,6 +1370,9 @@ def train_pairs_gpu(
                         kl_m = (((ratio - 1.0) - log_ratio) * mb_vf).sum(dim=1) / mb_cnt
                         job_active = job_active & (~(mb_has_data & (kl_m > 1.5 * target_kl)))
 
+    # ---- Đánh giá greedy: 1 episode tất định cho mỗi job bằng policy đã train ----
+    greedy = greedy_rollout_gpu(policy, env, M, E_max, sn_exp, en_exp, tc_exp, mn_exp, bud_exp, max_steps)
+
     elapsed_batch = time.perf_counter() - t_batch_start
     elapsed_per_job = elapsed_batch / M
 
@@ -1237,7 +1385,11 @@ def train_pairs_gpu(
                 assert save_checkpoints_dir is not None
                 target_path = (
                     Path(save_checkpoints_dir)
-                    / f"{start_id}_{end_id}_{hhmm.replace(':', '')}.safetensors"
+                    / (
+                        f"{start_id}_{end_id}_{hhmm.replace(':', '')}"
+                        + (f"_s{base_seed}" if base_seed else "")
+                        + ".safetensors"
+                    )
                 )
             save_street_policy_safetensors(
                 policy.slot_state_dict(m),
@@ -1278,7 +1430,21 @@ def train_pairs_gpu(
             "mean_score": float(np.mean(scores)) if scores else 0.0,
             "elapsed_s": elapsed_per_job,
             "time": hhmm,
+            "seed": int(base_seed),
+            # Kết quả chính: policy đã train chạy greedy.
+            "greedy_success": bool(greedy["success"][m]),
+            "greedy_score": float(greedy["score"][m]),
+            "greedy_min": float(greedy["elapsed_min"][m]),
+            "greedy_n_pois": len(greedy["pois"][m]),
+            "greedy_pois": greedy["pois"][m],
+            "greedy_forced_steps": int(greedy["forced_steps"][m]),
+            # Episode tốt nhất (điểm POI cao nhất, tới B đúng hạn) gặp lúc train.
+            "best_score": best_per_job[m][0] if best_per_job[m] else None,
+            "best_min": best_per_job[m][1] if best_per_job[m] else None,
+            "n_forced_episodes": forced_eps_per_job[m],
         }
+        if save_routes:
+            row["greedy_route"] = [int(graph.orig_node_idx[n]) for n in greedy["path"][m]]
         if save_times:
             row["travel_times_min"] = travel
         rows.append(row)

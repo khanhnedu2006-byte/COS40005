@@ -248,6 +248,12 @@ def test_edge_aco_ppo_return_rejects_narrow_shortcut(tmp_path: Path) -> None:
     assert walk_unknown.unknown_width_m == pytest.approx(1200.0)
     # Đường unknown_width 1200 m chịu phạt -0.05 * 1.2 = -0.06 ngoài time_penalty và success_bonus.
     expected_unknown_return = 1.0 - 0.05 * 1.2 - 0.01 * (walk_unknown.duration_s / 60.0)
+    # Shaping chuẩn gamma*Phi(s') - Phi(s) với Phi(đích) = 0 -> cộng thêm -Phi(s0).
+    rows = graph.active_poi_rows(StreetACOSolver._node_poi_mask(graph, 0), 1)
+    if len(rows):
+        d0 = float(graph.poi_distance_table("morning")[0, rows].min())
+        d0 = min(d0, 7200.0) if np.isfinite(d0) else 7200.0
+        expected_unknown_return += 0.02 * d0 / 60.0
     assert _walk_ppo_return(graph, walk_unknown, 480) == pytest.approx(expected_unknown_return)
 
     chosen = edge_aco(graph, "H01", "H02", budget_min=20.0, start_minute=480, iterations=12, seed=0)
@@ -335,7 +341,7 @@ def test_walk_ppo_return_matches_bus_route_env_step_by_step(edge_env: dict) -> N
         if terminated or truncated:
             assert info["success"] == 1.0
 
-    assert _walk_ppo_return(graph, walk, 480) == pytest.approx(total_env_reward)
+    assert _walk_ppo_return(graph, walk, 480, 1200.0) == pytest.approx(total_env_reward)
 
 
 def test_prune_zero_poi_cycles_caches_current_rank(edge_env: dict) -> None:

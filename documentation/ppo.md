@@ -447,3 +447,23 @@ python scripts/ppo_pairwise_train.py --pairs all --workers 11                  #
   1024/1024 reached D. The reward favours POI score, so routes fill the whole budget; min/max is the spread
   of explored routes, not a shortest-path estimate.
 - Step-by-step instructions for another machine: `documentation/ppo_pairwise_howto.md`.
+
+### 10.1 Standardisation (Dec 2026)
+
+- **Data**: `GraphData.load()` now reads `data/final` (`road_nodes.csv`, `road_edges.csv`, `pois.csv`):
+  per-slot edge times from the dataset, `ring_deep` edges blocked in `ban_noon`/`ban_evening`
+  (also removed from the Dijkstra used by the mask), POI scores from `pois.csv`. The old parquet graph
+  is still available with `GraphData.load(REDUCED_DIR)`.
+- **Road-size reward** (`size_level`, points per km): big +0.1 (first pass over an edge only, so loops
+  on big roads earn nothing), medium 0, small −0.5, local −2.0. Override with `level_reward_per_km`.
+- **Shaping** is now potential-based in the strict sense: `F = γ·Φ(s') − Φ(s)`,
+  `Φ(s) = −0.02 · min(time to nearest uncollected POI, budget) / 60`, `Φ(terminal) = 0`, with Φ(s')
+  computed after the POI at s' is collected. Distances use the current time slot (was the start slot).
+- **Mask** looks one slot change ahead: if driving the edge plus returning to B crosses into the next
+  slot, the return time is `max(now, next slot)`, so the bus does not enter the ring right before a ban.
+  Forced steps (no safe edge) are counted.
+- **Evaluation**: after training, each job runs one greedy episode; `greedy_*` is the reported result.
+  `best_*` = best training episode by POI score. Multiple seeds via `--seeds`; summary script
+  `scripts/ppo_pairwise_summary.py`.
+- Observation feature 3 is finite when B is unreachable (was NaN); tie-breaks between equidistant POIs
+  pick the higher score so CPU and GPU envs stay identical (tested step by step).
