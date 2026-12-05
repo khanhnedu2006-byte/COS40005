@@ -507,12 +507,7 @@ def train(
                 edge_features=getattr(model.policy, "edge_features", EDGE_FEATURES),
                 global_features=getattr(model.policy, "global_features", GLOBAL_FEATURES),
                 hidden_dim=getattr(model.policy, "hidden_dim", hidden),
-                extra_metadata={
-                    "start": start,
-                    "end": end,
-                    "slot": slot_of(start_minute),
-                    "episodes": str(done_eps),
-                },
+                extra_metadata={"mode": "generalist", "epochs": str(epochs)},
             )
         else:
             model.save(ckpt_p)

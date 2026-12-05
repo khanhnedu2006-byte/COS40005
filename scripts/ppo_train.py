@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--graph",
         choices=("reduced", "full"),
         default="reduced",
-        help="Chọn đồ thị huấn luyện: reduced (44.6k nút) hoặc full (93.8k nút).",
+        help="reduced = bộ data/final (37.7k nút, mặc định); full = đồ thị gốc stage1 (93.8k nút).",
     )
     ap.add_argument(
         "--checkpoint",
