@@ -19,7 +19,8 @@ import pandas as pd
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_GEOMETRY_FILE = _REPO_ROOT / "data" / "stage1" / "edge_geometries.parquet"
-_GEOM_CACHE: dict[tuple[str, int, int], dict[tuple[int, int], bytes]] = {}
+FINAL_GEOMETRY_FILE = _REPO_ROOT / "data" / "final" / "edge_geometries.parquet"
+_GEOM_CACHE: dict[str, tuple[int, int, dict[tuple[int, int], bytes]]] = {}
 
 
 def _seg_len_m(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -220,15 +221,15 @@ def build_edge_geometries(
 def load_edge_geometries(
     path: str | Path = DEFAULT_GEOMETRY_FILE,
 ) -> dict[tuple[int, int], bytes]:
-    """Load cached packed float32 curve points keyed by base ``(from_idx, to_idx)``."""
+    """Load cached packed float32 curve points keyed by ``(from_idx, to_idx)``."""
     p = Path(path)
     if not p.is_file():
         return {}
     stat = p.stat()
-    cache_key = (str(p.resolve()), stat.st_mtime_ns, stat.st_size)
-    cached = _GEOM_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+    resolved = str(p.resolve())
+    cached = _GEOM_CACHE.get(resolved)
+    if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+        return cached[2]
     df = pd.read_parquet(p, columns=["from_idx", "to_idx", "coords_blob"])
     mapping = {
         (int(u), int(v)): bytes(b)
@@ -238,9 +239,147 @@ def load_edge_geometries(
             df["coords_blob"].tolist(),
         )
     }
-    _GEOM_CACHE.clear()
-    _GEOM_CACHE[cache_key] = mapping
+    _GEOM_CACHE[resolved] = (stat.st_mtime_ns, stat.st_size, mapping)
     return mapping
+
+
+def build_final_edge_geometries(
+    final_nodes_path: str | Path,
+    final_edges_path: str | Path,
+    base_nodes_path: str | Path,
+    base_edges_path: str | Path,
+    base_geom_path: str | Path = DEFAULT_GEOMETRY_FILE,
+    out_path: str | Path = FINAL_GEOMETRY_FILE,
+) -> dict[str, int]:
+    """Reconstruct full curved polylines for ``data/final/road_edges.csv`` via base graph chains."""
+    from scipy.spatial import cKDTree
+
+    rn = pd.read_csv(final_nodes_path, encoding="utf-8-sig", usecols=["node_id", "lat", "lon"])
+    re = pd.read_csv(
+        final_edges_path, encoding="utf-8-sig", usecols=["from_node", "to_node", "length_m"]
+    )
+    bn = pd.read_parquet(base_nodes_path, columns=["node_idx", "lat", "lon"]).sort_values("node_idx")
+    be = pd.read_parquet(base_edges_path, columns=["from_idx", "to_idx", "length_m"])
+    base_geoms = load_edge_geometries(base_geom_path)
+
+    base_lon = bn["lon"].to_numpy(np.float64)
+    base_lat = bn["lat"].to_numpy(np.float64)
+    scale = np.array([111320.0, 106800.0])
+    tree = cKDTree(np.column_stack([base_lat, base_lon]) * scale)
+    _, matched_base = tree.query(rn[["lat", "lon"]].to_numpy(np.float64) * scale)
+    final_to_base = dict(zip(rn["node_id"].to_numpy(np.int64), matched_base.astype(np.int64)))
+
+    # Build lightweight CSR adjacency on base graph (keep shortest edge per (u, v)).
+    be_best = be.groupby(["from_idx", "to_idx"], as_index=False)["length_m"].min()
+    src = be_best["from_idx"].to_numpy(np.int64)
+    dst = be_best["to_idx"].to_numpy(np.int64)
+    w_len = be_best["length_m"].to_numpy(np.float64)
+    n_base = len(bn)
+    order = np.argsort(src, kind="stable")
+    src, dst, w_len = src[order], dst[order], w_len[order]
+    indptr = np.r_[0, np.cumsum(np.bincount(src, minlength=n_base))]
+    direct_len = {(int(u), int(v)): float(w) for u, v, w in zip(src, dst, w_len)}
+
+    # Group final edges by from_node so one bounded Dijkstra serves all outgoing edges from u.
+    grouped: dict[int, list[tuple[int, float]]] = {}
+    for fu, fv, flen in zip(
+        re["from_node"].to_numpy(np.int64),
+        re["to_node"].to_numpy(np.int64),
+        re["length_m"].to_numpy(np.float64),
+    ):
+        grouped.setdefault(int(fu), []).append((int(fv), float(flen)))
+
+    from_out: list[int] = []
+    to_out: list[int] = []
+    blobs: list[bytes] = []
+    matched = 0
+    curved = 0
+
+    for fu, targets in grouped.items():
+        u_base = final_to_base[fu]
+        need_search: list[tuple[int, int, float]] = []
+
+        for fv, flen in targets:
+            v_base = final_to_base[fv]
+            d_direct = direct_len.get((u_base, v_base))
+            if d_direct is not None and abs(d_direct - flen) <= max(5.0, 0.03 * flen):
+                matched += 1
+                blob = base_geoms.get((u_base, v_base))
+                if blob:
+                    curved += 1
+                    from_out.append(fu)
+                    to_out.append(fv)
+                    blobs.append(blob)
+            else:
+                need_search.append((fv, v_base, flen))
+
+        if not need_search:
+            continue
+
+        target_set = {vb for _, vb, _ in need_search}
+        max_lim = max(flen for _, _, flen in need_search) * 1.15 + 50.0
+        dist: dict[int, float] = {u_base: 0.0}
+        prev: dict[int, int] = {}
+        pq: list[tuple[float, int]] = [(0.0, u_base)]
+        remaining = set(target_set)
+        while pq and remaining:
+            d, cur = heapq.heappop(pq)
+            if d > dist.get(cur, float("inf")) or d > max_lim:
+                continue
+            if cur in remaining:
+                remaining.discard(cur)
+                if not remaining:
+                    break
+            lo, hi = int(indptr[cur]), int(indptr[cur + 1])
+            for k in range(lo, hi):
+                nxt = int(dst[k])
+                nd = d + float(w_len[k])
+                if nd <= max_lim and nd < dist.get(nxt, float("inf")):
+                    dist[nxt] = nd
+                    prev[nxt] = cur
+                    heapq.heappush(pq, (nd, nxt))
+
+        for fv, v_base, _flen in need_search:
+            if v_base not in prev:
+                continue
+            chain = [v_base]
+            cur = v_base
+            while cur != u_base:
+                cur = prev[cur]
+                chain.append(cur)
+            chain.reverse()
+
+            mid_pts: list[tuple[float, float]] = []
+            for j in range(len(chain) - 1):
+                a, b = chain[j], chain[j + 1]
+                blob = base_geoms.get((a, b))
+                if blob:
+                    arr = np.frombuffer(blob, dtype=np.float32).reshape(-1, 2)
+                    mid_pts.extend((float(x), float(y)) for x, y in arr)
+                if j < len(chain) - 2:
+                    mid_pts.append((float(base_lon[b]), float(base_lat[b])))
+            matched += 1
+            if mid_pts:
+                curved += 1
+                from_out.append(fu)
+                to_out.append(fv)
+                blobs.append(np.asarray(mid_pts, dtype=np.float32).reshape(-1).tobytes())
+
+    out = Path(out_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "from_idx": np.asarray(from_out, dtype=np.int32),
+            "to_idx": np.asarray(to_out, dtype=np.int32),
+            "coords_blob": blobs,
+        }
+    ).to_parquet(out, index=False)
+
+    return {
+        "final_edges": len(re),
+        "matched_edges": matched,
+        "curved_edges": curved,
+    }
 
 
 def unpack_mid_coords(blob: bytes | None) -> list[list[float]]:

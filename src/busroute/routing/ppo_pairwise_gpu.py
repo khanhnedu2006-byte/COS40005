@@ -1003,7 +1003,10 @@ def solve_with_trained_ppo(
         )
     request.check_cancelled()
     if ckpt.suffix.lower() == ".safetensors" and checkpoint_dataset(ckpt) == "final":
-        context = StreetContext(graph=final_graph(), orig_coords=None, edge_geometries=None)
+        from busroute.graph.edge_geometry import FINAL_GEOMETRY_FILE, load_edge_geometries
+
+        final_geoms = load_edge_geometries(FINAL_GEOMETRY_FILE) if FINAL_GEOMETRY_FILE.is_file() else None
+        context = StreetContext(graph=final_graph(), orig_coords=None, edge_geometries=final_geoms)
     else:
         context = StreetBaseSolver.parse_data(StreetPPOSolver(ckpt), data, request)
     model = load_street_checkpoint(ckpt, device="cpu") if ckpt.suffix.lower() == ".safetensors" else None

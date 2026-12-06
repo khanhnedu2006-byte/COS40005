@@ -219,8 +219,10 @@ def test_final_only_browser_shell(client):
         assert f'id="{obsolete}"' not in html
     assert "EventSource" not in script and "requestAnimationFrame" not in script
     assert "option.disabled = point.routing_available === false" in script
-    assert '<option value="aco">' in html
+    assert '<option value="dijkstra">' in html
     assert '<option value="ppo">' in html
+    for removed in ("alns", "vns", "aco"):
+        assert f'<option value="{removed}">' not in html
     assert '<option value="ppo_pairwise">' not in html
     assert 'id="checkpoint"' in html
     assert 'value="checkpoints/ppo_training.safetensors"' in html

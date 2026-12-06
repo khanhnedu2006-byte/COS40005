@@ -1090,8 +1090,11 @@
       state.byId = new Map(data.points.map((p) => [p.id, p]));
       state.ring = data.ring;
       populateEndpointOptions();
-      for (const [key, value] of Object.entries(data.defaults))
-        $(key).value = value;
+      for (const [key, value] of Object.entries(data.defaults)) {
+        const el = $(key);
+        if (el) el.value = value;
+      }
+      if (!$("algorithm").value) $("algorithm").value = "ppo";
       algorithmInputs();
       $("dataset-name").textContent =
         `${data.points.length} locations · ${data.matrix}`;

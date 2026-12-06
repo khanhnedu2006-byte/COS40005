@@ -468,7 +468,7 @@ def create_app(
             "matrix": "Road graph + road widths",
             "ring": cast(JSONObject, json.loads(RING_FILE.read_text(encoding="utf-8"))),
             "defaults": {
-                "algorithm": "alns",
+                "algorithm": "ppo",
                 "start": start,
                 "end": end,
                 "budget_min": 240,
